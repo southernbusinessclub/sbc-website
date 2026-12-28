@@ -243,11 +243,12 @@ export interface Database {
         Returns: Array<{
           school_year_start: number;
           term: "fall" | "christmas" | "spring";
-          opens_on: string;
-          break_starts_on: string;
-          closes_on: string;
+          opens_on: string | null;
+          break_starts_on: string | null;
+          closes_on: string | null;
+          state: "empty" | "past" | "current" | "upcoming";
+          round_status: "scheduled" | "open" | "closed" | null;
           confirmed: boolean;
-          round_opened: boolean;
         }>;
       };
       save_feedback_schedule: {

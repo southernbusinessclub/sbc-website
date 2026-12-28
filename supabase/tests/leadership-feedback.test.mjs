@@ -566,45 +566,131 @@ const soon = sql(
 check("Extra round refused when a scheduled round starts within 14 days", Boolean((await cody.db.rpc("open_extra_feedback_round")).error));
 sql(`delete from public.feedback_rounds where id = '${soon}';`);
 
-const nextYear = new Date().getFullYear() + 2; // far enough ahead not to clash with real rounds
-const win = (term, o, b, c) => ({ term, opens_on: `${o}`, break_starts_on: `${b}`, closes_on: `${c}` });
-const y = nextYear;
-const goodWindows = [
-  win("fall", `${y}-09-30`, `${y}-10-14`, `${y}-10-17`),
-  win("christmas", `${y}-11-29`, `${y}-12-17`, `${y + 1}-01-09`),
-  win("spring", `${y + 1}-02-24`, `${y + 1}-03-10`, `${y + 1}-03-19`),
-];
+// ---------------------------------------------------------------------------
+section("Dates: this school year and next");
+const cy = Number(sql("select public.feedback_current_school_year();"));
+const ny = cy + 1;
+const day = (offset) => sql(`select ((now() at time zone 'America/New_York')::date + ${offset})::text;`);
+const win = (term, o, b, c) => ({ term, opens_on: o, break_starts_on: b, closes_on: c });
+const schedule = async (p) => (await p.db.rpc("feedback_schedule")).data ?? [];
+const rowOf = (rows, year, term) => rows.find((r) => r.school_year_start === year && r.term === term);
+const springRound = () => sql(`select id from public.feedback_rounds where school_year_start = ${cy} and term = 'spring';`);
+const springBefore = springRound();
+
+let rows = await schedule(jv);
 check(
-  "Brooke can't edit the schedule",
-  Boolean((await brooke.db.rpc("save_feedback_schedule", { p_school_year_start: y, p_windows: goodWindows })).error),
+  "Leaders see all three windows of this year and next",
+  rows.length === 6 && rows[0].school_year_start === cy && rows[5].school_year_start === ny,
+  JSON.stringify(rows.map((r) => `${r.school_year_start}-${r.term}`)),
+);
+check("Brooke sees no schedule", (await schedule(brooke)).length === 0);
+const spring = rowOf(rows, cy, "spring");
+check(
+  "This year's Spring keeps its saved dates and stays scheduled",
+  spring?.opens_on === "2027-02-26" && spring?.break_starts_on === "2027-03-12" && spring?.closes_on === "2027-03-21" &&
+    spring?.round_status === "scheduled" && spring?.confirmed === true,
+  JSON.stringify(spring),
+);
+check(
+  "Brooke can't save dates",
+  Boolean((await brooke.db.rpc("save_feedback_schedule", { p_school_year_start: cy, p_windows: [] })).error),
+);
+
+// A past window (its break has ended) can be recorded but never opens.
+const pastFall = win("fall", day(-60), day(-45), day(-40));
+const savedPast = await andrew.db.rpc("save_feedback_schedule", { p_school_year_start: cy, p_windows: [pastFall] });
+check("Andrew records a past Fall window", !savedPast.error, savedPast.error?.message);
+rows = await schedule(jv);
+check("It shows as past", rowOf(rows, cy, "fall")?.state === "past" && !rowOf(rows, cy, "fall")?.round_status);
+check(
+  "Recording it didn't touch Spring or the year's confirmation",
+  springRound() === springBefore && rowOf(rows, cy, "spring")?.confirmed === true,
+);
+check("Confirming the year still works with a past window", !(await jv.db.rpc("confirm_feedback_schedule", { p_school_year_start: cy })).error);
+sql("select public.feedback_tick();");
+check(
+  "The past window never gets a round",
+  sql(`select count(*) from public.feedback_rounds where school_year_start = ${cy} and term = 'fall';`) === "0",
+);
+
+// A window that includes today would open at once: refused.
+const nowWindow = win("christmas", day(-20), day(-3), day(5));
+const refused = await andrew.db.rpc("save_feedback_schedule", { p_school_year_start: cy, p_windows: [nowWindow] });
+check("A window that includes today is refused", Boolean(refused.error) && /right away/.test(refused.error.message), refused.error?.message);
+check("…and nothing was saved", rowOf(await schedule(jv), cy, "christmas")?.state === "empty");
+sql(`insert into public.feedback_windows values (${cy}, 'christmas', '${day(-20)}', '${day(-3)}', '${day(5)}');`);
+check(
+  "Confirming refuses a saved window that has since reached today",
+  Boolean((await jv.db.rpc("confirm_feedback_schedule", { p_school_year_start: cy })).error),
+);
+sql(`delete from public.feedback_windows where school_year_start = ${cy} and term = 'christmas';`);
+
+check(
+  "Years other than this one and next are refused",
+  Boolean((await andrew.db.rpc("save_feedback_schedule", { p_school_year_start: cy + 2, p_windows: [] })).error),
+);
+check(
+  "Dates outside the school year are refused",
+  Boolean(
+    (await andrew.db.rpc("save_feedback_schedule", {
+      p_school_year_start: ny,
+      p_windows: [win("fall", `${ny + 1}-09-30`, `${ny + 1}-10-14`, `${ny + 1}-10-17`)],
+    })).error,
+  ),
 );
 check(
   "A window opening less than 14 days before its break is refused",
   Boolean(
     (await cody.db.rpc("save_feedback_schedule", {
-      p_school_year_start: y,
-      p_windows: [win("fall", `${y}-10-05`, `${y}-10-14`, `${y}-10-17`)],
+      p_school_year_start: ny,
+      p_windows: [win("fall", `${ny}-10-05`, `${ny}-10-14`, `${ny}-10-17`)],
     })).error,
   ),
 );
-check("Andrew saves the year", !(await andrew.db.rpc("save_feedback_schedule", { p_school_year_start: y, p_windows: goodWindows })).error);
-check(
-  "Saved but unconfirmed creates no rounds",
-  sql(`select count(*) from public.feedback_rounds where school_year_start = ${y};`) === "0",
-);
-check("JV confirms the year", !(await jv.db.rpc("confirm_feedback_schedule", { p_school_year_start: y })).error);
+
+// Next year: entered separately, confirmed separately.
+const nextWindows = [
+  win("fall", `${ny}-09-30`, `${ny}-10-14`, `${ny}-10-17`),
+  win("christmas", `${ny}-11-29`, `${ny}-12-17`, `${ny + 1}-01-09`),
+  win("spring", `${ny + 1}-02-24`, `${ny + 1}-03-10`, `${ny + 1}-03-19`),
+];
+check("Andrew saves next year", !(await andrew.db.rpc("save_feedback_schedule", { p_school_year_start: ny, p_windows: nextWindows })).error);
+const nextRounds = () => sql(`select count(*) from public.feedback_rounds where school_year_start = ${ny};`);
+check("Saved but unconfirmed creates no rounds", nextRounds() === "0");
+check("JV confirms next year", !(await jv.db.rpc("confirm_feedback_schedule", { p_school_year_start: ny })).error);
 check(
   "Confirming creates 3 rounds, midnight to 11:59 pm Eastern",
   sql(
     `select string_agg(to_char(opens_at at time zone 'America/New_York', 'MM-DD HH24:MI') || '>' ||
        to_char(closes_at at time zone 'America/New_York' - interval '1 minute', 'MM-DD HH24:MI'), ' ' order by opens_at)
-     from public.feedback_rounds where school_year_start = ${y};`,
+     from public.feedback_rounds where school_year_start = ${ny};`,
   ) === "09-30 00:00>10-17 23:59 11-29 00:00>01-09 23:59 02-24 00:00>03-19 23:59",
 );
-// Clean up so the real schedule check and later runs aren't affected.
-sql(`delete from public.feedback_rounds where school_year_start = ${y};
-     delete from public.feedback_year_confirmations where school_year_start = ${y};
-     delete from public.feedback_windows where school_year_start = ${y};`);
+check("This year is unaffected", springRound() === springBefore);
+const movedFall = win("fall", `${ny}-09-29`, `${ny}-10-14`, `${ny}-10-17`);
+await cody.db.rpc("save_feedback_schedule", { p_school_year_start: ny, p_windows: [movedFall] });
+rows = await schedule(jv);
+check(
+  "Changing an upcoming window drops just its round and asks for confirming again",
+  nextRounds() === "2" && rowOf(rows, ny, "fall")?.confirmed === false && rowOf(rows, ny, "spring")?.round_status === "scheduled",
+);
+check("Reconfirming schedules it again", !(await jv.db.rpc("confirm_feedback_schedule", { p_school_year_start: ny })).error && nextRounds() === "3");
+await cody.db.rpc("save_feedback_schedule", { p_school_year_start: ny, p_windows: [win("christmas", "", "", "")] });
+check(
+  "Clearing a window removes it and its round",
+  rowOf(await schedule(jv), ny, "christmas")?.state === "empty" && nextRounds() === "2",
+);
+const scheduleLog = (await cfg(jv)).log.map((l) => l.what);
+check(
+  "Date changes are logged",
+  scheduleLog.some((w) => w.startsWith(`Saved ${cy}–`) && w.includes("past, inactive")) &&
+    scheduleLog.some((w) => w.startsWith(`Confirmed the ${ny}–`)),
+);
+// Clean up: next year and the past Fall window go; this year's Spring stays.
+sql(`delete from public.feedback_rounds where school_year_start = ${ny};
+     delete from public.feedback_year_confirmations where school_year_start = ${ny};
+     delete from public.feedback_windows where school_year_start = ${ny};
+     delete from public.feedback_windows where school_year_start = ${cy} and term = 'fall';`);
 
 // ---------------------------------------------------------------------------
 section("Round closes early once every form is in");
