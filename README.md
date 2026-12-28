@@ -77,6 +77,67 @@ security boundary, not an oversight). To promote the very first one:
 Every officer after that can be promoted from `/admin` → Roster → the
 "Officer role" field directly — no database access needed.
 
+## Leadership feedback
+
+Officers review the President and VPs at `/account/leadership-feedback`
+(linked from My Account, officers only). All rules — who reviews whom, one
+submission each, results only after a round closes with 3+ responses — are
+enforced in the database (`supabase/migrations/20261228*`).
+
+**Positions** are the "Officer role" column in `/admin` → Roster, chosen
+from a fixed list (`officer_positions`). Only the President and VPs can
+change who holds a position; the database enforces it and logs every change.
+The list itself is edited by the site admin in the Supabase Table Editor.
+
+**Questions and reviewers** are edited by the President and VPs on the
+Leadership feedback page, which also shows them every leader's form exactly
+as reviewers see it (view-only) and a log of who changed what. An edit
+updates the open round only until its first response, then waits for the
+next round. Results always need 3 responses, and nobody reviews themselves.
+Past results stay with the person reviewed, whatever their position later.
+
+**Setup, once per Supabase project:** apply the migrations in order. pg_cron
+must be enabled (Database → Extensions); it runs `feedback_tick` every 5
+minutes to open rounds and scramble closed ones, and a nightly vacuum.
+
+**Turning on email (not done yet).** Nothing sends email on its own: no job
+calls `/api/feedback/cron`, and that route sends only with
+`FEEDBACK_CRON_SECRET`, `RESEND_API_KEY` and `FEEDBACK_EMAIL_MODE=live`
+all set in Vercel. To turn it on: set those three, enable pg_net, store the
+route URL and the same secret in Vault as `feedback_cron_url` and
+`feedback_cron_secret`, then schedule:
+
+```sql
+select cron.schedule('feedback-emails', '*/10 * * * *', $$
+  select net.http_post(
+    url := (select decrypted_secret from vault.decrypted_secrets where name = 'feedback_cron_url'),
+    headers := jsonb_build_object('Content-Type', 'application/json', 'Authorization',
+      'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'feedback_cron_secret')),
+    body := '{}'::jsonb);
+$$);
+```
+
+**What can still identify a reviewer.** Responses carry no reviewer id or
+timestamp, and every submit and every round close rewrites the round's
+responses and assignments in random order, so `xmin` and row order no longer
+link a response to whoever wrote it. Someone with database or Supabase
+account access — currently Andrew, the site's database admin — could still use:
+- the submitted flags, read repeatedly while a round is open (for example,
+  the first response about a leader belongs to the only person marked
+  submitted for them);
+- Postgres WAL, backups and point-in-time recovery, which record each insert
+  as it happened;
+- old row versions on disk until the nightly `vacuum full`, and freed disk
+  blocks after that;
+- Supabase API request logs, which show which login called
+  `submit_leader_feedback` and when (but not what they sent);
+- the email log and Resend, which show who got the 3-day reminder (who hadn't
+  submitted yet);
+- a round that closes early, whose closing time is the last submission's time.
+
+Leaders see none of this. In the app they get only averages and shuffled
+written answers, and only about themselves.
+
 ## Deployment
 
 Live at [saubusinessclub.com](https://www.saubusinessclub.com), hosted on

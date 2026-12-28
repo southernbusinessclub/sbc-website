@@ -16,6 +16,8 @@ export interface AdminConsoleProps {
   initialRoster: RosterRow[];
   initialEvents: EventRow[];
   initialJoinRequests: JoinRequestRow[];
+  positions: string[];
+  canChangePositions: boolean;
 }
 
 const TABS = ["Roster", "Events", "Join requests"] as const;
@@ -27,6 +29,8 @@ export function AdminConsole({
   initialRoster,
   initialEvents,
   initialJoinRequests,
+  positions,
+  canChangePositions,
 }: AdminConsoleProps) {
   const [tab, setTab] = useState<(typeof TABS)[number]>("Roster");
   const { toast, show, hide } = useToast();
@@ -49,7 +53,13 @@ export function AdminConsole({
 
         <Tabs tabs={[...TABS]} value={tab} onChange={(v) => setTab(v as (typeof TABS)[number])} className={styles.tabs} />
 
-        {tab === "Roster" ? <RosterTab officerId={officerId} initialRoster={initialRoster} onNotify={show} /> : null}
+        {tab === "Roster" ? <RosterTab
+            officerId={officerId}
+            initialRoster={initialRoster}
+            positions={positions}
+            canChangePositions={canChangePositions}
+            onNotify={show}
+          /> : null}
         {tab === "Events" ? <EventsTab initialEvents={initialEvents} onNotify={show} /> : null}
         {tab === "Join requests" ? (
           <JoinRequestsTab initialRequests={initialJoinRequests} onNotify={show} />

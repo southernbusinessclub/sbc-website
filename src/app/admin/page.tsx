@@ -28,8 +28,15 @@ export default async function AdminPage() {
     redirect("/account");
   }
 
-  const [{ data: members }, { data: dues }, { data: rsvps }, { data: events }, { data: joinRequests }] =
-    await Promise.all([
+  const [
+    { data: members },
+    { data: dues },
+    { data: rsvps },
+    { data: events },
+    { data: joinRequests },
+    { data: positions },
+    { data: isLeader },
+  ] = await Promise.all([
       supabase.from("members").select("*").order("first_name"),
       supabase.from("dues").select("member_id,paid").eq("school_year", CURRENT_SCHOOL_YEAR),
       supabase.from("rsvps").select("member_id,event_id"),
@@ -39,6 +46,8 @@ export default async function AdminPage() {
         .select("*")
         .eq("status", "pending")
         .order("created_at", { ascending: false }),
+      supabase.from("officer_positions").select("label").order("sort"),
+      supabase.rpc("is_leader"),
     ]);
 
   const duesByMember = new Map((dues ?? []).map((d) => [d.member_id, d.paid]));
@@ -89,6 +98,8 @@ export default async function AdminPage() {
       initialRoster={roster}
       initialEvents={eventRows}
       initialJoinRequests={requestRows}
+      positions={(positions ?? []).map((p) => p.label)}
+      canChangePositions={Boolean(isLeader)}
     />
   );
 }

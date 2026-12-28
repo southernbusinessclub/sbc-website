@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { Badge, Button, Card, Icon } from "@/components/ui";
 import { AttendedEvents, type FeedbackState } from "@/components/account/AttendedEvents";
 import { SettingsCard } from "@/components/account/SettingsCard";
+import { FEEDBACK_PATH } from "@/lib/leadership-feedback";
 import { CURRENT_SCHOOL_YEAR, DUES_EMAIL_TAG, TREASURER, mailtoHref } from "@/lib/school-year";
 import { isSupabaseConfigured } from "@/lib/supabase/is-configured";
 import { createClient } from "@/lib/supabase/server";
@@ -240,6 +241,27 @@ export default async function AccountPage() {
           </div>
 
           <div className={styles.sidebar}>
+            {member.officer_role ? (
+              <Card variant="plain">
+                <Badge tone="accent" icon="message-square">
+                  Officers only
+                </Badge>
+                <h3 className={styles.sideCardTitle}>Leadership feedback</h3>
+                <p className={styles.sideCardBody}>
+                  Give feedback on the President and VPs when a round is open, and see your own results.
+                </p>
+                <Button
+                  as="a"
+                  href={FEEDBACK_PATH}
+                  variant="outline"
+                  size="sm"
+                  iconAfter="arrow-right"
+                  style={{ textDecoration: "none" }}
+                >
+                  Open
+                </Button>
+              </Card>
+            ) : null}
             <Card variant="brand">
               <div className={styles.duesCardLabel}>Dues</div>
               <div className={styles.duesCardValue}>{paid ? "Paid" : "$10 owed"}</div>

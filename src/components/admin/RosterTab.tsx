@@ -23,19 +23,29 @@ const FILTERS = ["Everyone", "Dues unpaid", "Dues paid", "Officers"] as const;
 function OfficerRoleCell({
   member,
   isSelf,
+  positions,
+  canChange,
   onSaved,
   onNotify,
 }: {
   member: RosterRow;
   isSelf: boolean;
+  positions: string[];
+  canChange: boolean;
   onSaved: (role: string | null) => void;
   onNotify: (t: { title: string; message: string }) => void;
 }) {
   const [value, setValue] = useState(member.officerRole ?? "");
   const [saving, setSaving] = useState(false);
 
-  const save = async () => {
-    const next = value.trim() || null;
+  // Only the President and VPs can change positions (enforced in the
+  // database too); everyone else sees the position read-only.
+  if (!canChange) {
+    return <span className={styles.tdMuted}>{member.officerRole ?? "Not an officer"}</span>;
+  }
+
+  const save = async (raw: string) => {
+    const next = raw || null;
     if (next === (member.officerRole ?? null)) return;
     if (isSelf && next === null) {
       setValue(member.officerRole ?? "");
@@ -62,14 +72,14 @@ function OfficerRoleCell({
   };
 
   return (
-    <Input
-      placeholder="Not an officer"
+    <Select
+      aria-label={`Position for ${member.name}`}
       value={value}
       disabled={saving}
-      onChange={(e) => setValue(e.target.value)}
-      onBlur={save}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") e.currentTarget.blur();
+      options={[{ value: "", label: "Not an officer" }, ...positions]}
+      onChange={(e) => {
+        setValue(e.target.value);
+        void save(e.target.value);
       }}
     />
   );
@@ -142,10 +152,14 @@ function toCsv(rows: RosterRow[]): string {
 export function RosterTab({
   officerId,
   initialRoster,
+  positions,
+  canChangePositions,
   onNotify,
 }: {
   officerId: string;
   initialRoster: RosterRow[];
+  positions: string[];
+  canChangePositions: boolean;
   onNotify: (t: { title: string; message: string }) => void;
 }) {
   const [roster, setRoster] = useState(initialRoster);
@@ -281,6 +295,8 @@ export function RosterTab({
                   <OfficerRoleCell
                     member={m}
                     isSelf={m.id === officerId}
+                    positions={positions}
+                    canChange={canChangePositions}
                     onNotify={onNotify}
                     onSaved={(role) =>
                       setRoster((r) => r.map((row) => (row.id === m.id ? { ...row, officerRole: role } : row)))

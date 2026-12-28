@@ -1,0 +1,595 @@
+// Security tests for leadership feedback. Run ONLY against a separate test
+// Supabase project that already has every migration applied:
+//
+//   node --env-file=.env.test.local supabase/tests/leadership-feedback.test.mjs
+//
+// .env.test.local (gitignored) needs TEST_SUPABASE_URL, TEST_SUPABASE_ANON_KEY,
+// TEST_SUPABASE_SERVICE_ROLE_KEY and TEST_DATABASE_URL. Optionally
+// TEST_SITE_URL + TEST_CRON_SECRET to also test /api/feedback/cron against a
+// local `next dev` pointed at the test project.
+//
+// Creates throwaway @southern.edu auth users that are confirmed directly, so
+// no email is ever sent.
+
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { createClient } from "@supabase/supabase-js";
+
+const env = (k) => {
+  if (!process.env[k]) throw new Error(`Missing ${k}`);
+  return process.env[k];
+};
+const URL_ = env("TEST_SUPABASE_URL");
+const ANON = env("TEST_SUPABASE_ANON_KEY");
+const SERVICE = env("TEST_SUPABASE_SERVICE_ROLE_KEY");
+// Supabase shows the connection string with the raw password; psql needs it
+// percent-encoded.
+const DB = env("TEST_DATABASE_URL").replace(/^(postgres(?:ql)?:\/\/[^:]+:)(.*)(@[^@]+)$/, (_, head, pw, tail) => {
+  let raw = pw;
+  try {
+    if (/%[0-9A-Fa-f]{2}/.test(pw)) raw = decodeURIComponent(pw);
+  } catch {}
+  return head + encodeURIComponent(raw) + tail;
+});
+
+if (process.env.NEXT_PUBLIC_SUPABASE_URL && URL_ === process.env.NEXT_PUBLIC_SUPABASE_URL) {
+  throw new Error("TEST_SUPABASE_URL matches the live project URL. Refusing to run.");
+}
+
+const service = createClient(URL_, SERVICE, { auth: { persistSession: false, autoRefreshToken: false } });
+// Errors carry only psql's stderr — never the command line, which holds the password.
+const sql = (q) => {
+  try {
+    return execFileSync("psql", [DB, "-v", "ON_ERROR_STOP=1", "-qtAc", q], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch (e) {
+    throw new Error(`psql failed: ${String(e.stderr || "").trim()}`);
+  }
+};
+const sqlFails = (q) => {
+  try {
+    sql(q);
+    return null;
+  } catch (e) {
+    return e.message;
+  }
+};
+
+let passed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) {
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } else {
+    failures.push(name);
+    console.log(`  ✗ ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+const section = (t) => console.log(`\n${t}`);
+// An API write that was refused outright or matched no rows.
+const denied = (r) => Boolean(r.error) || (r.data ?? []).length === 0;
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+const run = Date.now().toString(36);
+const PEOPLE = {
+  brooke: { role: "social", label: "Social head" },
+  steve: { role: "legacy", label: "Legacy head" },
+  sarah: { role: "finance", label: "Finance head" },
+  nathan: { role: "marketing", label: "Marketing head" },
+  bella: { role: "secretary", label: "Secretary" },
+  cody: { role: "vp_internal", label: "VP of Internal Affairs" },
+  andrew: { role: "vp_external", label: "VP of External Affairs" },
+  jv: { role: "president", label: "President" },
+  member: { role: null, label: null }, // an ordinary club member
+};
+const PASSWORD = `Pw-${randomUUID()}`;
+
+section("Setup");
+// Close anything a crashed earlier run left open, so rounds don't overlap.
+sql("update public.feedback_rounds set closes_at = now() where opens_at <= now() and closes_at > now();");
+sql("delete from public.feedback_rounds where kind = 'extra' and opens_at > now();");
+// Positions come from members.officer_role: only this run's people hold one.
+sql("update public.members set officer_role = null where officer_role is not null;");
+
+for (const [key, p] of Object.entries(PEOPLE)) {
+  p.email = `fbtest-${run}-${key}@southern.edu`;
+  const { data, error } = await service.auth.admin.createUser({ email: p.email, password: PASSWORD, email_confirm: true });
+  if (error) throw error;
+  p.userId = data.user.id;
+  const { data: m, error: mErr } = await service
+    .from("members")
+    .insert({
+      user_id: p.userId,
+      first_name: key[0].toUpperCase() + key.slice(1),
+      last_name: `Test${run}`,
+      email: p.email,
+      member_since: "2026",
+      officer_role: p.label,
+    })
+    .select("id")
+    .single();
+  if (mErr) throw mErr;
+  p.memberId = m.id;
+  p.db = createClient(URL_, ANON, { auth: { persistSession: false, autoRefreshToken: false } });
+  const { error: signInErr } = await p.db.auth.signInWithPassword({ email: p.email, password: PASSWORD });
+  if (signInErr) throw signInErr;
+}
+const anon = createClient(URL_, ANON, { auth: { persistSession: false } });
+const { brooke, steve, sarah, nathan, bella, cody, andrew, jv, member } = PEOPLE;
+console.log(`  created ${Object.keys(PEOPLE).length} test accounts (run ${run})`);
+
+// The starting questions and review pairs, as the migration seeds them.
+const SHARED = [
+  "Communicates clearly and early enough to act on",
+  "Follows through on what they commit to",
+  "Gives officers the support they need to do their roles",
+  "Listens to ideas and disagreement",
+  "Comes prepared and uses meeting time well",
+  "Gives officers real ownership without leaving them on their own",
+];
+const DEFAULT_QUESTIONS = [
+  ...SHARED.map((text) => ({ leader_position: null, text })),
+  { leader_position: "president", text: "Sets a clear direction and priorities for the club" },
+  { leader_position: "president", text: "Makes timely decisions and keeps both VP areas connected" },
+  { leader_position: "vp_internal", text: "Plans events and development trips with enough lead time" },
+  { leader_position: "vp_internal", text: "Keeps Internal Affairs roles and tasks clear" },
+  { leader_position: "vp_external", text: "Reviews work and gives useful feedback quickly" },
+  { leader_position: "vp_external", text: "Keeps fundraising and marketing goals clear" },
+];
+const DEFAULT_PAIRS = [
+  ["social", "vp_internal"], ["social", "president"], ["legacy", "vp_internal"], ["legacy", "president"],
+  ["finance", "vp_external"], ["finance", "president"], ["marketing", "vp_external"], ["marketing", "president"],
+  ["secretary", "vp_internal"], ["secretary", "vp_external"], ["secretary", "president"],
+  ["vp_internal", "president"], ["vp_external", "president"],
+].map(([reviewer_position, leader_position]) => ({ reviewer_position, leader_position }));
+async function resetConfig() {
+  const current = (await PEOPLE.jv.db.rpc("feedback_config")).data;
+  const byText = new Map(current.questions.map((q) => [`${q.leader_position}|${q.text}`, q.id]));
+  const { error } = await PEOPLE.jv.db.rpc("save_feedback_config", {
+    p_questions: DEFAULT_QUESTIONS.map((q) => ({ ...q, id: byText.get(`${q.leader_position}|${q.text}`) })),
+    p_pairs: DEFAULT_PAIRS,
+  });
+  if (error) throw new Error(`resetConfig: ${error.message}`);
+}
+await resetConfig();
+
+const roundA = sql(
+  "insert into public.feedback_rounds (name, kind, opens_at, closes_at) " +
+    "values ('Test round A', 'extra', now(), now() + interval '1 day') returning id;",
+);
+
+const mine = async (p) => (await p.db.rpc("my_feedback_assignments")).data ?? [];
+const idFor = async (p, leader) =>
+  (await mine(p)).find((a) => a.leader_name.startsWith(leader[0].toUpperCase() + leader.slice(1)))?.assignment_id;
+const RATINGS = [5, 4, 3, 0, 5, 4, 3, 2];
+const submit = (p, assignmentId, ratings = RATINGS) =>
+  p.db.rpc("submit_leader_feedback", {
+    p_assignment_id: assignmentId,
+    p_ratings: ratings,
+    p_keep_doing: `keep ${randomUUID().slice(0, 6)}`,
+    p_start_doing: "",
+    p_change_or_stop: "an example",
+  });
+
+// ---------------------------------------------------------------------------
+section("Assignments: each reviewer sees only their own");
+const names = async (p) => (await mine(p)).map((a) => a.leader_name.split(" ")[0]).sort().join(",");
+check("Brooke reviews Cody and JV", (await names(brooke)) === "Cody,Jv");
+check("Sarah reviews Andrew and JV", (await names(sarah)) === "Andrew,Jv");
+check("Bella reviews Andrew, Cody and JV", (await names(bella)) === "Andrew,Cody,Jv");
+check("Cody reviews JV", (await names(cody)) === "Jv");
+check("JV reviews nobody", (await names(jv)) === "");
+check("JV is told a round is open", ((await jv.db.rpc("feedback_current_round")).data ?? []).length === 1);
+check("A non-officer sees no assignments", (await names(member)) === "");
+check("A non-officer isn't told about the round", ((await member.db.rpc("feedback_current_round")).data ?? []).length === 0);
+check("Signed-out callers can't list assignments", Boolean((await anon.rpc("my_feedback_assignments")).error));
+
+// ---------------------------------------------------------------------------
+section("Submitting");
+const sarahAndrew = await idFor(sarah, "andrew");
+check("Brooke can't submit on Sarah's assignment (unassigned leader)", Boolean((await submit(brooke, sarahAndrew)).error));
+check("Brooke can't submit with a made-up assignment id", Boolean((await submit(brooke, randomUUID())).error));
+const brookeJv = await idFor(brooke, "jv");
+check("7 ratings are rejected", Boolean((await submit(brooke, brookeJv, RATINGS.slice(1))).error));
+check("A rating of 6 is rejected", Boolean((await submit(brooke, brookeJv, [6, 4, 3, 0, 5, 4, 3, 2])).error));
+check("A rating of -1 is rejected", Boolean((await submit(brooke, brookeJv, [-1, 4, 3, 0, 5, 4, 3, 2])).error));
+check("Brooke submits for JV", !(await submit(brooke, brookeJv)).error);
+check("Brooke can't submit for JV twice", Boolean((await submit(brooke, brookeJv)).error));
+check("Brooke's JV form shows Submitted", (await mine(brooke)).find((a) => a.assignment_id === brookeJv)?.submitted === true);
+check("A non-officer can't submit on Brooke's assignment", Boolean((await submit(member, await idFor(brooke, "cody"))).error));
+check("Signed-out callers can't submit", Boolean((await submit({ db: anon }, await idFor(steve, "jv"))).error));
+
+for (const [p, leader] of [
+  [steve, "jv"],
+  [sarah, "jv"],
+  [nathan, "jv"],
+  [brooke, "cody"],
+  [steve, "cody"],
+  [bella, "cody"],
+  [sarah, "andrew"],
+]) {
+  const { error } = await submit(p, await idFor(p, leader));
+  if (error) throw new Error(`setup submit failed: ${error.message}`);
+}
+check("JV has 4, Cody 3, Andrew 1 responses", sql(
+  `select string_agg(n::text, ',' order by leader_member_id = '${jv.memberId}' desc, leader_member_id = '${cody.memberId}' desc)
+   from (select leader_member_id, count(*) n from public.feedback_responses where round_id = '${roundA}' group by 1) x;`,
+) === "4,3,1");
+
+// ---------------------------------------------------------------------------
+section("No direct reads or writes through the API");
+for (const table of [
+  "feedback_responses",
+  "feedback_assignments",
+  "feedback_rounds",
+  "feedback_round_leaders",
+  "feedback_questions",
+  "feedback_review_pairs",
+  "leadership_change_log",
+  "feedback_windows",
+  "feedback_email_log",
+]) {
+  const asReviewer = await brooke.db.from(table).select("*");
+  const asLeader = await jv.db.from(table).select("*");
+  const asAnon = await anon.from(table).select("*");
+  check(
+    `${table}: no select for reviewer, leader or anon`,
+    [asReviewer, asLeader, asAnon].every((r) => r.error || (r.data ?? []).length === 0),
+  );
+}
+check(
+  "Reviewer can't insert a response directly",
+  Boolean((await brooke.db.from("feedback_responses").insert({ round_id: roundA, leader_member_id: jv.memberId, ratings: RATINGS })).error),
+);
+check(
+  "Reviewer can't flip an assignment to unsubmitted",
+  ((await brooke.db.from("feedback_assignments").update({ submitted: false }).eq("id", brookeJv).select()).data ?? []).length === 0 &&
+    sql(`select submitted from public.feedback_assignments where id = '${brookeJv}';`) === "t",
+);
+check(
+  "Officer can't write questions directly",
+  Boolean((await brooke.db.from("feedback_questions").insert({ text: "x", sort: 1 })).error),
+);
+check(
+  "Officer can't write review pairs directly",
+  Boolean((await brooke.db.from("feedback_review_pairs").insert({ reviewer_position: "social", leader_position: "vp_external" })).error),
+);
+check(
+  "Officer can't edit the positions list",
+  denied(await brooke.db.from("officer_positions").update({ leads: true }).eq("key", "social").select()) &&
+    sql("select leads from public.officer_positions where key = 'social';") === "f",
+);
+check(
+  "Officer can't read the change log",
+  Boolean((await brooke.db.from("leadership_change_log").select("*")).error),
+);
+for (const fn of ["feedback_emails_due", "feedback_tick", "feedback_open_due_rounds", "feedback_scramble_closed_rounds"]) {
+  check(`Officer can't call ${fn}`, Boolean((await brooke.db.rpc(fn)).error));
+}
+check("Officer can't call feedback_scramble_round", Boolean((await brooke.db.rpc("feedback_scramble_round", { p_round_id: roundA })).error));
+check("Officer can't call feedback_mark_email_sent", Boolean((await brooke.db.rpc("feedback_mark_email_sent", { p_batch_key: "x" })).error));
+
+// ---------------------------------------------------------------------------
+section("Results stay hidden while the round is open");
+for (const p of [jv, cody, andrew]) {
+  const { data, error } = await p.db.rpc("my_feedback_results");
+  check(`${p.email.split("-")[2].split("@")[0]}: no results while open`, !error && (data ?? []).length === 0);
+}
+const progress = (await cody.db.rpc("feedback_round_progress")).data ?? [];
+check("Cody sees round-wide progress 8 of 13", progress[0]?.submitted === 8 && progress[0]?.assigned === 13);
+check("Brooke (not a manager) sees no progress", ((await brooke.db.rpc("feedback_round_progress")).data ?? []).length === 0);
+check(
+  "Progress has only counts, no names",
+  JSON.stringify(Object.keys(progress[0] ?? {}).sort()) === JSON.stringify(["assigned", "closes_at", "kind", "round_name", "submitted"]),
+);
+
+// ---------------------------------------------------------------------------
+section("Rounds: one at a time, no early close, no extension");
+check("Brooke can't open an extra round", Boolean((await brooke.db.rpc("open_extra_feedback_round")).error));
+check("Cody can't open a second round while one is open", Boolean((await cody.db.rpc("open_extra_feedback_round")).error));
+check(
+  "An open round can't be extended",
+  Boolean(sqlFails(`update public.feedback_rounds set closes_at = closes_at + interval '1 day' where id = '${roundA}';`)),
+);
+check(
+  "An open round can't be moved",
+  Boolean(sqlFails(`update public.feedback_rounds set opens_at = opens_at - interval '1 day' where id = '${roundA}';`)),
+);
+check("An opened round can't be deleted", Boolean(sqlFails(`delete from public.feedback_rounds where id = '${roundA}';`)));
+check(
+  "Responses can't be edited even by the database owner",
+  Boolean(sqlFails(`update public.feedback_responses set keep_doing = 'x' where round_id = '${roundA}';`)),
+);
+check(
+  "Responses can't be deleted even by the database owner",
+  Boolean(sqlFails(`delete from public.feedback_responses where round_id = '${roundA}';`)),
+);
+
+// ---------------------------------------------------------------------------
+section("xmin no longer links a response to its reviewer");
+const xmins = sql(
+  `select count(distinct xmin::text) from (select xmin from public.feedback_responses where round_id = '${roundA}'
+   union all select xmin from public.feedback_assignments where round_id = '${roundA}') x;`,
+);
+check("All of the round's responses and assignments share one xmin after each submit", xmins === "1", `distinct xmin = ${xmins}`);
+
+// ---------------------------------------------------------------------------
+section("Impersonation through the members table (Brooke is an officer)");
+const before = sql(`select user_id || '|' || email || '|' || id from public.members where id = '${jv.memberId}';`);
+const upd = (patch, id) => brooke.db.from("members").update(patch).eq("id", id).select();
+check("Can't unlink her own login", denied(await upd({ user_id: null }, brooke.memberId)));
+check("Can't unlink JV's login", denied(await upd({ user_id: null }, jv.memberId)));
+check("Can't move her login onto JV's record", denied(await upd({ user_id: brooke.userId }, jv.memberId)));
+check("Can't move JV's login onto her record", denied(await upd({ user_id: jv.userId }, brooke.memberId)));
+check("Can't change JV's email", denied(await upd({ email: `fbtest-${run}-x@southern.edu` }, jv.memberId)));
+check("Can't change JV's record id", denied(await upd({ id: randomUUID() }, jv.memberId)));
+check("Can't delete JV's record", denied(await brooke.db.from("members").delete().eq("id", jv.memberId).select()));
+check("Can't claim JV's record by email", !(await brooke.db.rpc("claim_roster", { lookup_email: jv.email })).data?.id);
+check("JV's record is unchanged", sql(`select user_id || '|' || email || '|' || id from public.members where id = '${jv.memberId}';`) === before);
+check("Brooke still only sees her own assignments", (await names(brooke)) === "Cody,Jv");
+const fieldEdit = await upd({ major: "Accounting" }, member.memberId);
+check("Officers can still edit other roster fields (/admin keeps working)", !fieldEdit.error && fieldEdit.data?.length === 1);
+
+// ---------------------------------------------------------------------------
+section("Positions: only the President and VPs change them");
+const setRole = (p, role, id) => p.db.from("members").update({ officer_role: role }).eq("id", id).select();
+const roleOf = (id) => sql(`select coalesce(officer_role, '-') from public.members where id = '${id}';`);
+const cfg = async (p) => (await p.db.rpc("feedback_config")).data;
+check("Brooke (Social head) can't give someone a position", denied(await setRole(brooke, "Secretary", member.memberId)));
+check("Brooke can't make herself President", denied(await setRole(brooke, "President", brooke.memberId)));
+check("Brooke can't remove someone's position", denied(await setRole(brooke, null, steve.memberId)));
+check("A non-officer can't give themself a position", denied(await setRole(member, "President", member.memberId)));
+check(
+  "Those positions are unchanged",
+  roleOf(member.memberId) === "-" && roleOf(brooke.memberId) === "Social head" && roleOf(steve.memberId) === "Legacy head",
+);
+check("A position has to be on the list", Boolean((await setRole(cody, "Supreme Leader", member.memberId)).error));
+check("Cody (VP) can give someone a position", !denied(await setRole(cody, "Secretary", member.memberId)));
+check("Cody can remove it again", !denied(await setRole(cody, null, member.memberId)));
+const positionLog = (await cfg(jv)).log;
+check(
+  "Both changes are logged with Cody's name",
+  positionLog[0]?.by.startsWith("Cody") && positionLog[0]?.what.startsWith("Removed Member") &&
+    positionLog[1]?.by.startsWith("Cody") && positionLog[1]?.what.startsWith("Made Member"),
+  JSON.stringify(positionLog.slice(0, 2)),
+);
+
+// ---------------------------------------------------------------------------
+section("Form previews (President and VPs)");
+const responsesBefore = sql(`select count(*) from public.feedback_responses where round_id = '${roundA}';`);
+const previews = (await jv.db.rpc("feedback_form_previews")).data ?? [];
+check("JV sees a view-only form for each of the 3 leaders", previews.length === 3 && previews.every((p) => p.questions.length === 8));
+check(
+  "The President's preview matches what reviewers see in the open round",
+  JSON.stringify(previews.find((p) => p.leader_label === "President")?.questions) ===
+    JSON.stringify((await mine(steve)).find((a) => a.leader_label === "President")?.questions) &&
+    previews.every((p) => p.source === "open"),
+);
+check(
+  "Cody and Andrew see them too",
+  ((await cody.db.rpc("feedback_form_previews")).data ?? []).length === 3 &&
+    ((await andrew.db.rpc("feedback_form_previews")).data ?? []).length === 3,
+);
+check("Brooke sees none", ((await brooke.db.rpc("feedback_form_previews")).data ?? []).length === 0);
+check("Previewing saved nothing", sql(`select count(*) from public.feedback_responses where round_id = '${roundA}';`) === responsesBefore);
+
+// ---------------------------------------------------------------------------
+section("Question editor");
+const saveAs = (p, questions, pairs = DEFAULT_PAIRS) =>
+  p.db.rpc("save_feedback_config", { p_questions: questions, p_pairs: pairs });
+const withIds = async () => (await cfg(jv)).questions;
+check("Brooke can't open the editor", (await cfg(brooke)) === null);
+check("Brooke can't save questions", Boolean((await saveAs(brooke, await withIds())).error));
+check(
+  "Nobody can review themselves",
+  Boolean((await saveAs(cody, await withIds(), [...DEFAULT_PAIRS, { reviewer_position: "president", leader_position: "president" }])).error),
+);
+check(
+  "Only the President and VPs can be reviewed",
+  Boolean((await saveAs(cody, await withIds(), [...DEFAULT_PAIRS, { reviewer_position: "president", leader_position: "social" }])).error),
+);
+check("Empty questions are refused", Boolean((await saveAs(cody, [...(await withIds()), { leader_position: null, text: "   " }])).error));
+check("A reviewed leader needs at least one question", Boolean((await saveAs(cody, [])).error));
+const NEW_Q = "Runs officer meetings that end on time";
+const added = await saveAs(cody, [...(await withIds()), { leader_position: "president", text: NEW_Q }]);
+check("Cody adds a question about the President", !added.error && added.data?.changed === true, added.error?.message);
+check("It doesn't change the open round, which already has responses", added.data?.applied_to_open_round === false);
+check("Reviewers in the open round still see 8 questions", (await mine(nathan)).every((a) => a.questions.length === 8));
+const editLog = (await cfg(andrew)).log;
+check(
+  "Andrew sees who added it, and that it waits for the next round",
+  editLog.some((l) => l.by.startsWith("Cody") && l.what.includes(NEW_Q)) &&
+    editLog.some((l) => l.what.startsWith("Applies from the next round")),
+);
+check("JV sees the same log", JSON.stringify((await cfg(jv)).log[0]) === JSON.stringify(editLog[0]));
+const noop = await saveAs(cody, await withIds());
+check("Saving with no changes logs nothing", noop.data?.changed === false && JSON.stringify((await cfg(jv)).log[0]) === JSON.stringify(editLog[0]));
+
+// ---------------------------------------------------------------------------
+section("Cron route");
+if (process.env.TEST_SITE_URL && process.env.TEST_CRON_SECRET) {
+  const post = (auth) =>
+    fetch(`${process.env.TEST_SITE_URL}/api/feedback/cron`, { method: "POST", headers: auth ? { Authorization: auth } : {} });
+  check("No secret → 401", (await post(null)).status === 401);
+  check("Wrong secret → 401", (await post("Bearer nope")).status === 401);
+  check("GET isn't allowed", (await fetch(`${process.env.TEST_SITE_URL}/api/feedback/cron`)).status === 405);
+  const res = await post(`Bearer ${process.env.TEST_CRON_SECRET}`);
+  const body = await res.json();
+  const opened = body.batches?.find((b) => b.batch === `round:${roundA}:opened`);
+  check("Right secret → dry run lists the opened batch, sends nothing", res.ok && body.mode === "dry-run" && opened?.recipients === 7 && opened?.sent === 0);
+  check("Response contains no email addresses", !JSON.stringify(body).includes("@"));
+} else {
+  console.log("  (skipped — set TEST_SITE_URL and TEST_CRON_SECRET to run)");
+}
+
+// ---------------------------------------------------------------------------
+section("After the round closes");
+sql(`update public.feedback_rounds set closes_at = now() where id = '${roundA}';`);
+check("Nathan can't submit after close", Boolean((await submit(nathan, await idFor(nathan, "andrew"))).error));
+const jvResults = (await jv.db.rpc("my_feedback_results")).data ?? [];
+check("JV sees results (4 responses)", jvResults.length === 1 && jvResults[0].response_count === 4);
+check(
+  "JV's averages leave out Not sure",
+  jvResults[0]?.averages?.[0] == 5 && jvResults[0]?.averages?.[3] === null && jvResults[0]?.averages?.[7] == 2,
+  JSON.stringify(jvResults[0]?.averages),
+);
+check("JV's empty written answers are dropped", jvResults[0]?.start_doing?.length === 0 && jvResults[0]?.keep_doing?.length === 4);
+check("JV's results carry no reviewer info", !JSON.stringify(jvResults).match(/fbtest|member|reviewer/i));
+check("Cody sees results (exactly 3)", ((await cody.db.rpc("my_feedback_results")).data ?? []).length === 1);
+check("Andrew sees nothing (only 1 response)", ((await andrew.db.rpc("my_feedback_results")).data ?? []).length === 0);
+check("Brooke (not reviewed) sees nothing", ((await brooke.db.rpc("my_feedback_results")).data ?? []).length === 0);
+check("Round was scrambled on close", sql(`select scrambled_at is not null from public.feedback_rounds where id = '${roundA}';`) === "t");
+check(
+  "A closed round can't be reopened",
+  Boolean(sqlFails(`update public.feedback_rounds set closes_at = now() + interval '1 day' where id = '${roundA}';`)),
+);
+check("A closed round can't be renamed", Boolean(sqlFails(`update public.feedback_rounds set name = 'x' where id = '${roundA}';`)));
+
+// ---------------------------------------------------------------------------
+section("Results stay with the person, not the position");
+check("Cody moves JV to Secretary", !denied(await setRole(cody, "Secretary", jv.memberId)));
+check("Cody makes Brooke President", !denied(await setRole(cody, "President", brooke.memberId)));
+const jvMoved = (await jv.db.rpc("my_feedback_results")).data ?? [];
+check("JV still sees the results about him, labeled President", jvMoved.length === 1 && jvMoved[0].leader_label === "President");
+check("The new President sees none of them", ((await brooke.db.rpc("my_feedback_results")).data ?? []).length === 0);
+check("JV, no longer a leader, loses the editor", (await cfg(jv)) === null);
+check("Brooke, now President, gets it", (await cfg(brooke)) !== null);
+await setRole(cody, "President", jv.memberId);
+await setRole(cody, "Social head", brooke.memberId);
+check("Positions restored", roleOf(jv.memberId) === "President" && roleOf(brooke.memberId) === "Social head");
+
+// ---------------------------------------------------------------------------
+section("Extra rounds and the schedule");
+const soon = sql(
+  "insert into public.feedback_rounds (name, kind, opens_at, closes_at) " +
+    "values ('Test scheduled soon', 'scheduled', now() + interval '10 days', now() + interval '11 days') returning id;",
+);
+check("Extra round refused when a scheduled round starts within 14 days", Boolean((await cody.db.rpc("open_extra_feedback_round")).error));
+sql(`delete from public.feedback_rounds where id = '${soon}';`);
+
+const nextYear = new Date().getFullYear() + 2; // far enough ahead not to clash with real rounds
+const win = (term, o, b, c) => ({ term, opens_on: `${o}`, break_starts_on: `${b}`, closes_on: `${c}` });
+const y = nextYear;
+const goodWindows = [
+  win("fall", `${y}-09-30`, `${y}-10-14`, `${y}-10-17`),
+  win("christmas", `${y}-11-29`, `${y}-12-17`, `${y + 1}-01-09`),
+  win("spring", `${y + 1}-02-24`, `${y + 1}-03-10`, `${y + 1}-03-19`),
+];
+check(
+  "Brooke can't edit the schedule",
+  Boolean((await brooke.db.rpc("save_feedback_schedule", { p_school_year_start: y, p_windows: goodWindows })).error),
+);
+check(
+  "A window opening less than 14 days before its break is refused",
+  Boolean(
+    (await cody.db.rpc("save_feedback_schedule", {
+      p_school_year_start: y,
+      p_windows: [win("fall", `${y}-10-05`, `${y}-10-14`, `${y}-10-17`)],
+    })).error,
+  ),
+);
+check("Andrew saves the year", !(await andrew.db.rpc("save_feedback_schedule", { p_school_year_start: y, p_windows: goodWindows })).error);
+check(
+  "Saved but unconfirmed creates no rounds",
+  sql(`select count(*) from public.feedback_rounds where school_year_start = ${y};`) === "0",
+);
+check("JV confirms the year", !(await jv.db.rpc("confirm_feedback_schedule", { p_school_year_start: y })).error);
+check(
+  "Confirming creates 3 rounds, midnight to 11:59 pm Eastern",
+  sql(
+    `select string_agg(to_char(opens_at at time zone 'America/New_York', 'MM-DD HH24:MI') || '>' ||
+       to_char(closes_at at time zone 'America/New_York' - interval '1 minute', 'MM-DD HH24:MI'), ' ' order by opens_at)
+     from public.feedback_rounds where school_year_start = ${y};`,
+  ) === "09-30 00:00>10-17 23:59 11-29 00:00>01-09 23:59 02-24 00:00>03-19 23:59",
+);
+// Clean up so the real schedule check and later runs aren't affected.
+sql(`delete from public.feedback_rounds where school_year_start = ${y};
+     delete from public.feedback_year_confirmations where school_year_start = ${y};
+     delete from public.feedback_windows where school_year_start = ${y};`);
+
+// ---------------------------------------------------------------------------
+section("Round closes early once every form is in");
+const { data: roundB, error: openErr } = await cody.db.rpc("open_extra_feedback_round");
+check("Cody opens an extra round", !openErr && Boolean(roundB), openErr?.message);
+check(
+  "It closes at 11:59 pm Eastern on its 14th day",
+  sql(
+    `select ((closes_at - interval '1 minute') at time zone 'America/New_York')::date - (opens_at at time zone 'America/New_York')::date
+       || ' ' || to_char((closes_at - interval '1 minute') at time zone 'America/New_York', 'HH24:MI')
+     from public.feedback_rounds where id = '${roundB}';`,
+  ) === "13 23:59",
+);
+
+// Before round B's first response, an edit still updates it.
+const bQuestions = async (p, label) => (await mine(p)).find((a) => a.leader_label === label)?.questions;
+check("Round B opened with the added question (9 about the President)", (await bQuestions(steve, "President"))?.length === 9);
+const REWORDED = "Communicates clearly, early enough to act on";
+const edited = (await withIds()).map((q) => (q.text === SHARED[0] ? { ...q, text: REWORDED } : q));
+const i1 = edited.findIndex((q) => q.text === SHARED[1]);
+const i2 = edited.findIndex((q) => q.text === SHARED[2]);
+[edited[i1], edited[i2]] = [edited[i2], edited[i1]];
+const noMarketingForJv = DEFAULT_PAIRS.filter((p) => !(p.reviewer_position === "marketing" && p.leader_position === "president"));
+const applied = await saveAs(andrew, edited, noMarketingForJv);
+check("Andrew's edit applies to round B, which has no responses yet", applied.data?.applied_to_open_round === true, applied.error?.message);
+check("Reviewers see the reworded question", (await bQuestions(steve, "President"))?.[0] === REWORDED);
+check("…and the new order", (await bQuestions(steve, "President"))?.[1] === SHARED[2]);
+check("Nathan (Marketing) no longer reviews JV in round B", !(await mine(nathan)).some((a) => a.leader_label === "President"));
+const appliedLog = (await cfg(jv)).log.slice(0, 6).map((l) => l.what);
+check(
+  "The log lists each change",
+  appliedLog.some((w) => w.startsWith("Reworded")) && appliedLog.some((w) => w.startsWith("Reordered")) &&
+    appliedLog.includes("Marketing head no longer reviews President") &&
+    appliedLog.some((w) => w.startsWith("Applied to the open round")),
+  JSON.stringify(appliedLog),
+);
+const ratingsFor = (a) => a.questions.map(() => 4);
+const brookeB = (await mine(brooke)).find((a) => a.leader_label === "VP of Internal Affairs");
+const first = await submit(brooke, brookeB.assignment_id, ratingsFor(brookeB));
+check("First response in round B", !first.error, first.error?.message);
+const late = await saveAs(andrew, await withIds(), DEFAULT_PAIRS);
+check("After the first response, edits wait for the next round", late.data?.changed === true && late.data?.applied_to_open_round === false);
+check("Round B's forms didn't change", !(await mine(nathan)).some((a) => a.leader_label === "President"));
+
+for (const p of [brooke, steve, sarah, nathan, bella, cody, andrew]) {
+  for (const a of await mine(p)) {
+    if (a.submitted) continue;
+    const { error } = await submit(p, a.assignment_id, ratingsFor(a));
+    if (error) throw new Error(`round B submit failed: ${error.message}`);
+  }
+}
+check("Round closed after the last form", ((await jv.db.rpc("feedback_current_round")).data ?? []).length === 0);
+check("Andrew now sees round B results (3 responses)", ((await andrew.db.rpc("my_feedback_results")).data ?? []).length === 1);
+const jvB = ((await jv.db.rpc("my_feedback_results")).data ?? [])[0];
+check("JV's round B results use round B's questions", jvB?.questions.length === 9 && jvB?.questions[0] === REWORDED && jvB?.response_count === 6);
+await resetConfig();
+
+// ---------------------------------------------------------------------------
+section("Only the intended functions are callable from the API");
+const API = [
+  "confirm_feedback_schedule", "feedback_config", "feedback_current_round", "feedback_form_previews", "feedback_round_progress",
+  "feedback_schedule", "is_leader", "my_feedback_assignments", "my_feedback_results", "open_extra_feedback_round",
+  "save_feedback_config", "save_feedback_schedule", "submit_leader_feedback",
+];
+const privs = sql(
+  `select string_agg(p.proname || ':' || has_function_privilege('anon', p.oid, 'execute') || ':' ||
+     has_function_privilege('authenticated', p.oid, 'execute'), ',' order by p.proname)
+   from pg_proc p
+   where p.pronamespace = 'public'::regnamespace
+     and (p.proname like '%feedback%' or p.proname in ('is_leader', 'members_guard_position', 'members_guard_identity'));`,
+).split(",").map((x) => x.split(":"));
+check("Signed-out visitors can call none of them", privs.every(([, a]) => a === "false"), JSON.stringify(privs.filter(([, a]) => a !== "false")));
+const callable = privs.filter(([, , au]) => au === "true").map(([n]) => n).sort();
+check("Signed-in users can call exactly the page's functions", JSON.stringify(callable) === JSON.stringify(API), JSON.stringify(callable));
+
+// ---------------------------------------------------------------------------
+section("Summary");
+console.log(`  ${passed} passed, ${failures.length} failed`);
+if (failures.length) {
+  for (const f of failures) console.log(`  ✗ ${f}`);
+  process.exit(1);
+}
