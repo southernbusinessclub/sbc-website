@@ -410,17 +410,6 @@
   opacity: 0.6;
 }
 
-/* Safari and iOS fill an empty date field with today's date, shown faintly;
-   hide it so an unset date looks unset. Typing into a focused field shows. */
-.dateInput[data-empty="true"]::-webkit-date-and-time-value,
-.dateInput[data-empty="true"]::-webkit-datetime-edit {
-  color: transparent;
-}
-
-.dateInput[data-empty="true"]:focus::-webkit-datetime-edit {
-  color: inherit;
-}
-
 .windowFields {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

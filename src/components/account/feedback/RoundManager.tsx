@@ -6,6 +6,7 @@ import { Badge, Button, Card, Dialog, Input } from "@/components/ui";
 import { createClient } from "@/lib/supabase/client";
 import { ACADEMIC_CALENDAR_URL, TERMS, formatCloses, formatDay, schoolYearLabel } from "@/lib/leadership-feedback";
 import { cx } from "@/lib/cx";
+import { formatTyped, isoToTyped, typedToIso } from "@/lib/date-input";
 import styles from "./feedback.module.css";
 
 type Term = (typeof TERMS)[number]["term"];
@@ -30,6 +31,7 @@ interface Progress {
   assigned: number;
 }
 
+/** Dates as typed: MM/DD/YYYY, possibly incomplete. */
 type WindowDraft = { opens_on: string; break_starts_on: string; closes_on: string };
 type Result = PromiseLike<{ error: { message: string } | null }>;
 
@@ -40,10 +42,12 @@ const FIELDS = [
 ] as const;
 
 const draftOf = (row: ScheduleRow | undefined): WindowDraft => ({
-  opens_on: row?.opens_on ?? "",
-  break_starts_on: row?.break_starts_on ?? "",
-  closes_on: row?.closes_on ?? "",
+  opens_on: isoToTyped(row?.opens_on ?? ""),
+  break_starts_on: isoToTyped(row?.break_starts_on ?? ""),
+  closes_on: isoToTyped(row?.closes_on ?? ""),
 });
+
+const isValidTyped = (typed: string) => typed === "" || typedToIso(typed) !== null;
 
 /** What a window's chip says, and whether it's inactive (grayed out). */
 function windowStatus(row: ScheduleRow | undefined, confirmed: boolean): { text: string; inactive: boolean } {
@@ -55,7 +59,10 @@ function windowStatus(row: ScheduleRow | undefined, confirmed: boolean): { text:
   return { text: confirmed ? "Not scheduled yet" : "Needs confirming", inactive: false };
 }
 
-/** Empty date fields stay visibly empty: Safari would otherwise show today's date. */
+/**
+ * A date typed as MM/DD/YYYY in a plain text field, so it looks the same in
+ * every browser: empty shows the placeholder, never today's date.
+ */
 function DateField({
   label,
   value,
@@ -67,16 +74,22 @@ function DateField({
   disabled: boolean;
   onChange: (value: string) => void;
 }) {
+  const [focused, setFocused] = useState(false);
+  const invalid = !focused && !isValidTyped(value);
   return (
     <Input
-      type="date"
+      type="text"
+      inputMode="numeric"
+      autoComplete="off"
       label={label}
+      placeholder="MM / DD / YYYY"
+      maxLength={10}
       value={value}
       disabled={disabled}
-      className={styles.dateInput}
-      data-empty={value ? undefined : "true"}
-      hint={value ? undefined : "Not set"}
-      onChange={(e) => onChange(e.target.value)}
+      error={invalid ? "Enter a real date as MM/DD/YYYY." : undefined}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+      onChange={(e) => onChange(formatTyped(e.target.value))}
     />
   );
 }
@@ -116,6 +129,7 @@ function YearCard({
     return status === "open" || status === "closed";
   };
   const changed = TERMS.filter(({ term }) => JSON.stringify(drafts[term]) !== JSON.stringify(draftOf(rowFor(term))));
+  const allValid = changed.every(({ term }) => Object.values(drafts[term]).every(isValidTyped));
   const needsConfirming = rows.some((r) => r.state === "upcoming" && !r.round_status);
   const settled = confirmed && !needsConfirming;
 
@@ -124,7 +138,14 @@ function YearCard({
       () =>
         createClient().rpc("save_feedback_schedule", {
           p_school_year_start: year,
-          p_windows: changed.filter(({ term }) => !locked(term)).map(({ term }) => ({ term, ...drafts[term] })),
+          p_windows: changed
+            .filter(({ term }) => !locked(term))
+            .map(({ term }) => ({
+              term,
+              opens_on: typedToIso(drafts[term].opens_on) ?? "",
+              break_starts_on: typedToIso(drafts[term].break_starts_on) ?? "",
+              closes_on: typedToIso(drafts[term].closes_on) ?? "",
+            })),
         }),
       "Dates saved.",
     );
@@ -174,7 +195,7 @@ function YearCard({
       })}
 
       <div className={styles.formActions}>
-        <Button variant="outline" onClick={save} disabled={busy || changed.length === 0}>
+        <Button variant="outline" onClick={save} disabled={busy || changed.length === 0 || !allValid}>
           Save dates
         </Button>
         <Button onClick={confirm} disabled={busy || changed.length > 0 || settled}>
