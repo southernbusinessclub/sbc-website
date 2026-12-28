@@ -98,7 +98,7 @@ export function RoundManager({ progress, schedule }: { progress: Progress | null
   return (
     <div>
       <div className="sbc-eyebrow" style={{ marginBottom: 10 }}>
-        President &amp; VPs
+        President &amp; Vice Presidents
       </div>
       <h2 className={styles.blockTitle}>Rounds</h2>
       {message ? (

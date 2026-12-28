@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
 import { Badge, Button, Input, Select, Switch } from "@/components/ui";
+import { type OfficerRole, roleName, sortRoles } from "@/lib/officer-roles";
 import { CURRENT_SCHOOL_YEAR } from "@/lib/school-year";
 import { createClient } from "@/lib/supabase/client";
 import styles from "./admin.module.css";
@@ -13,6 +14,8 @@ export interface RosterRow {
   standing: string | null;
   major: string | null;
   memberSince: string;
+  positionKey: string | null;
+  /** The role's current title, looked up from positionKey. */
   officerRole: string | null;
   duesPaid: boolean;
   eventsCount: number;
@@ -23,32 +26,37 @@ const FILTERS = ["Everyone", "Dues unpaid", "Dues paid", "Officers"] as const;
 function OfficerRoleCell({
   member,
   isSelf,
-  positions,
+  roles,
   canChange,
   onSaved,
   onNotify,
 }: {
   member: RosterRow;
   isSelf: boolean;
-  positions: string[];
+  roles: OfficerRole[];
   canChange: boolean;
-  onSaved: (role: string | null) => void;
+  onSaved: (positionKey: string | null) => void;
   onNotify: (t: { title: string; message: string }) => void;
 }) {
-  const [value, setValue] = useState(member.officerRole ?? "");
+  const [value, setValue] = useState(member.positionKey ?? "");
   const [saving, setSaving] = useState(false);
 
-  // Only the President and VPs can change positions (enforced in the
-  // database too); everyone else sees the position read-only.
+  // Only the President and Vice Presidents can change who holds a role
+  // (enforced in the database too); everyone else sees it read-only.
   if (!canChange) {
     return <span className={styles.tdMuted}>{member.officerRole ?? "Not an officer"}</span>;
   }
 
+  const nameOf = (key: string) => {
+    const role = roles.find((r) => r.key === key);
+    return role ? roleName(role, roles) : "that role";
+  };
+
   const save = async (raw: string) => {
     const next = raw || null;
-    if (next === (member.officerRole ?? null)) return;
+    if (next === (member.positionKey ?? null)) return;
     if (isSelf && next === null) {
-      setValue(member.officerRole ?? "");
+      setValue(member.positionKey ?? "");
       onNotify({
         title: "Can't remove your own access",
         message: "Have another officer do it, or edit it directly in Supabase, so you don't lock yourself out.",
@@ -57,17 +65,17 @@ function OfficerRoleCell({
     }
     setSaving(true);
     const supabase = createClient();
-    const { error } = await supabase.from("members").update({ officer_role: next }).eq("id", member.id);
+    const { error } = await supabase.from("members").update({ position_key: next }).eq("id", member.id);
     setSaving(false);
     if (error) {
-      setValue(member.officerRole ?? "");
+      setValue(member.positionKey ?? "");
       onNotify({ title: "Couldn't update officer role", message: error.message });
       return;
     }
     onSaved(next);
     onNotify({
       title: next ? "Officer role set" : "Officer role removed",
-      message: next ? `${member.name} is now listed as ${next}.` : `${member.name} is no longer an officer.`,
+      message: next ? `${member.name} is now ${nameOf(next)}.` : `${member.name} is no longer an officer.`,
     });
   };
 
@@ -76,7 +84,10 @@ function OfficerRoleCell({
       aria-label={`Position for ${member.name}`}
       value={value}
       disabled={saving}
-      options={[{ value: "", label: "Not an officer" }, ...positions]}
+      options={[
+        { value: "", label: "Not an officer" },
+        ...sortRoles(roles).map((r) => ({ value: r.key, label: roleName(r, roles) })),
+      ]}
       onChange={(e) => {
         setValue(e.target.value);
         void save(e.target.value);
@@ -151,18 +162,24 @@ function toCsv(rows: RosterRow[]): string {
 
 export function RosterTab({
   officerId,
-  initialRoster,
-  positions,
+  rows,
+  setRows: setRoster,
+  roles,
   canChangePositions,
   onNotify,
 }: {
   officerId: string;
-  initialRoster: RosterRow[];
-  positions: string[];
+  rows: RosterRow[];
+  setRows: Dispatch<SetStateAction<RosterRow[]>>;
+  roles: OfficerRole[];
   canChangePositions: boolean;
   onNotify: (t: { title: string; message: string }) => void;
 }) {
-  const [roster, setRoster] = useState(initialRoster);
+  // Titles come from the role, so a rename in the Roles tab shows here at once.
+  const roster = rows.map((r) => ({
+    ...r,
+    officerRole: r.positionKey ? (roles.find((role) => role.key === r.positionKey)?.title ?? null) : null,
+  }));
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<(typeof FILTERS)[number]>("Everyone");
 
@@ -295,11 +312,11 @@ export function RosterTab({
                   <OfficerRoleCell
                     member={m}
                     isSelf={m.id === officerId}
-                    positions={positions}
+                    roles={roles}
                     canChange={canChangePositions}
                     onNotify={onNotify}
-                    onSaved={(role) =>
-                      setRoster((r) => r.map((row) => (row.id === m.id ? { ...row, officerRole: role } : row)))
+                    onSaved={(positionKey) =>
+                      setRoster((r) => r.map((row) => (row.id === m.id ? { ...row, positionKey } : row)))
                     }
                   />
                 </td>

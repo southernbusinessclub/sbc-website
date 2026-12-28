@@ -44,7 +44,7 @@ async function makeUser(key) {
   if (e2) throw e2;
   return { userId: data.user.id, email: emailFor(key), db };
 }
-async function makeMember(user, key, officerRole = null) {
+async function makeMember(user, key, positionKey = null) {
   const { data, error } = await service
     .from("members")
     .insert({
@@ -53,7 +53,7 @@ async function makeMember(user, key, officerRole = null) {
       last_name: `Guard${run}`,
       email: user?.email ?? emailFor(key),
       member_since: "2026",
-      officer_role: officerRole,
+      position_key: positionKey,
     })
     .select("*")
     .single();
@@ -63,12 +63,12 @@ async function makeMember(user, key, officerRole = null) {
 
 console.log("\nSetup");
 const officer = await makeUser("officer");
-const officerRow = await makeMember(officer, "officer", "Social head");
+const officerRow = await makeMember(officer, "officer", "events");
 const victim = await makeUser("victim"); // a signed-in officer the attacker wants to become
-const victimRow = await makeMember(victim, "victim", "President");
+const victimRow = await makeMember(victim, "victim", "president");
 const plain = await makeUser("plain"); // an ordinary member
 const plainRow = await makeMember(plain, "plain");
-const unclaimedOfficerRow = await makeMember(null, "unclaimedofficer", "Secretary");
+const unclaimedOfficerRow = await makeMember(null, "unclaimedofficer", "secretary");
 const unclaimedRow = await makeMember(null, "unclaimed");
 console.log("  created test users and member records");
 
@@ -105,9 +105,9 @@ check("The other member is still themself", (await victim.db.rpc("current_member
 
 console.log("\nEverything else still works");
 const asPresident = victim.db; // the President can change positions; other officers can't
-const setRole = (db, role, id) => db.from("members").update({ officer_role: role }).eq("id", id).select();
-check("A non-leader officer can't change positions", blocked(await setRole(asOfficer, "Finance head", plainRow.id)));
-check("The President can give someone a position (/admin Roster)", !blocked(await setRole(asPresident, "Finance head", plainRow.id)));
+const setRole = (db, key, id) => db.from("members").update({ position_key: key }).eq("id", id).select();
+check("A non-leader officer can't change who holds a role", blocked(await setRole(asOfficer, "treasurer", plainRow.id)));
+check("The President can give someone a role (/admin Roster)", !blocked(await setRole(asPresident, "treasurer", plainRow.id)));
 check("…and clear it again", !blocked(await setRole(asPresident, null, plainRow.id)));
 check("Officer can edit other fields (major, standing)", !blocked(await upd({ major: "Accounting", standing: "Junior" }, plainRow.id)));
 check("Officer can fix the email on an unclaimed non-officer record", !blocked(await upd({ email: emailFor("fixed") }, unclaimedRow.id)));
@@ -158,7 +158,7 @@ check("Approving a request whose login and email don't match is refused", Boolea
 // Leave no extra position holders behind for the other suites.
 await service
   .from("members")
-  .update({ officer_role: null })
+  .update({ position_key: null })
   .in("id", [officerRow.id, victimRow.id, unclaimedOfficerRow.id]);
 
 console.log("\nSummary");

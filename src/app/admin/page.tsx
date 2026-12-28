@@ -46,7 +46,7 @@ export default async function AdminPage() {
         .select("*")
         .eq("status", "pending")
         .order("created_at", { ascending: false }),
-      supabase.from("officer_positions").select("label").order("sort"),
+      supabase.from("officer_positions").select("key,title,reports_to,leads,sort").order("sort"),
       supabase.rpc("is_leader"),
     ]);
 
@@ -65,6 +65,7 @@ export default async function AdminPage() {
     standing: m.standing,
     major: m.major,
     memberSince: m.member_since,
+    positionKey: m.position_key,
     officerRole: m.officer_role,
     duesPaid: duesByMember.get(m.id) ?? false,
     eventsCount: rsvpCountByMember.get(m.id) ?? 0,
@@ -98,7 +99,7 @@ export default async function AdminPage() {
       initialRoster={roster}
       initialEvents={eventRows}
       initialJoinRequests={requestRows}
-      positions={(positions ?? []).map((p) => p.label)}
+      initialRoles={positions ?? []}
       canChangePositions={Boolean(isLeader)}
     />
   );

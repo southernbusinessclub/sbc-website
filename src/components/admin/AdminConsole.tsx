@@ -3,9 +3,11 @@
 import { useState } from "react";
 import { Button, Tabs } from "@/components/ui";
 import { ToastViewport } from "@/components/site/ToastViewport";
+import type { OfficerRole } from "@/lib/officer-roles";
 import { useToast } from "@/lib/useToast";
 import { EventsTab, type EventRow } from "./EventsTab";
 import { JoinRequestsTab, type JoinRequestRow } from "./JoinRequestsTab";
+import { RolesTab } from "./RolesTab";
 import { RosterTab, type RosterRow } from "./RosterTab";
 import styles from "./admin.module.css";
 
@@ -16,11 +18,11 @@ export interface AdminConsoleProps {
   initialRoster: RosterRow[];
   initialEvents: EventRow[];
   initialJoinRequests: JoinRequestRow[];
-  positions: string[];
+  initialRoles: OfficerRole[];
   canChangePositions: boolean;
 }
 
-const TABS = ["Roster", "Events", "Join requests"] as const;
+const TABS = ["Roster", "Roles", "Events", "Join requests"] as const;
 
 export function AdminConsole({
   officerId,
@@ -29,10 +31,13 @@ export function AdminConsole({
   initialRoster,
   initialEvents,
   initialJoinRequests,
-  positions,
+  initialRoles,
   canChangePositions,
 }: AdminConsoleProps) {
   const [tab, setTab] = useState<(typeof TABS)[number]>("Roster");
+  // Shared by the Roster and Roles tabs, and kept across tab switches.
+  const [roster, setRoster] = useState(initialRoster);
+  const [roles, setRoles] = useState(initialRoles);
   const { toast, show, hide } = useToast();
 
   return (
@@ -53,13 +58,19 @@ export function AdminConsole({
 
         <Tabs tabs={[...TABS]} value={tab} onChange={(v) => setTab(v as (typeof TABS)[number])} className={styles.tabs} />
 
-        {tab === "Roster" ? <RosterTab
+        {tab === "Roster" ? (
+          <RosterTab
             officerId={officerId}
-            initialRoster={initialRoster}
-            positions={positions}
+            rows={roster}
+            setRows={setRoster}
+            roles={roles}
             canChangePositions={canChangePositions}
             onNotify={show}
-          /> : null}
+          />
+        ) : null}
+        {tab === "Roles" ? (
+          <RolesTab roles={roles} roster={roster} canEdit={canChangePositions} onRolesChange={setRoles} onNotify={show} />
+        ) : null}
         {tab === "Events" ? <EventsTab initialEvents={initialEvents} onNotify={show} /> : null}
         {tab === "Join requests" ? (
           <JoinRequestsTab initialRequests={initialJoinRequests} onNotify={show} />

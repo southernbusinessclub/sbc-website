@@ -61,7 +61,7 @@ export function QuestionEditor({ config }: { config: FeedbackConfig }) {
     { key: null, title: "Asked about every leader", detail: "Shown first on every form." },
     ...leaders.map((l) => ({
       key: l.key,
-      title: `Only about the ${l.label}`,
+      title: `Only about the ${l.name}`,
       detail: l.holders.length ? `Currently ${l.holders.map((h) => h.name).join(", ")}.` : "Nobody holds this position.",
     })),
   ];
@@ -102,7 +102,7 @@ export function QuestionEditor({ config }: { config: FeedbackConfig }) {
   const reviewerWarnings = leaders.flatMap((l) => {
     const reviewerPositions = config.positions.filter((p) => pairs.has(pairKey(p.key, l.key)));
     if (reviewerPositions.length === 0) {
-      return [`Nobody reviews the ${l.label}, so they won't be in rounds.`];
+      return [`Nobody reviews the ${l.name}, so they won't be in rounds.`];
     }
     return l.holders.flatMap((holder) => {
       const reviewers = new Set(
@@ -110,7 +110,7 @@ export function QuestionEditor({ config }: { config: FeedbackConfig }) {
       );
       return reviewers.size < MIN_RESPONSES
         ? [
-            `${holder.name} (${l.label}) would have ${reviewers.size} reviewer${reviewers.size === 1 ? "" : "s"}. ` +
+            `${holder.name} (${l.name}) would have ${reviewers.size} reviewer${reviewers.size === 1 ? "" : "s"}. ` +
               `Results need at least ${MIN_RESPONSES} responses, so they couldn't see any.`,
           ]
         : [];
@@ -154,7 +154,7 @@ export function QuestionEditor({ config }: { config: FeedbackConfig }) {
   return (
     <div>
       <div className="sbc-eyebrow" style={{ marginBottom: 10 }}>
-        President &amp; VPs
+        President &amp; Vice Presidents
       </div>
       <h2 className={styles.blockTitle}>Questions and reviewers</h2>
       <p className={styles.blockBody}>
@@ -229,14 +229,14 @@ export function QuestionEditor({ config }: { config: FeedbackConfig }) {
 
         {leaders.map((l) => (
           <Card key={`pairs-${l.key}`} variant="plain">
-            <h3 className={styles.resultTitle}>Who reviews the {l.label}</h3>
+            <h3 className={styles.resultTitle}>Who reviews the {l.name}</h3>
             <div className={styles.pairGrid}>
               {config.positions
                 .filter((p) => p.key !== l.key)
                 .map((p) => (
                   <Checkbox
                     key={p.key}
-                    label={p.label}
+                    label={p.name}
                     description={p.holders.length ? p.holders.map((h) => h.name).join(", ") : "Nobody holds this"}
                     checked={pairs.has(pairKey(p.key, l.key))}
                     onChange={() => togglePair(p.key, l.key)}
@@ -279,7 +279,7 @@ export function QuestionEditor({ config }: { config: FeedbackConfig }) {
 
         <Card variant="plain">
           <h3 className={styles.resultTitle}>Change log</h3>
-          <p className={styles.sideBody}>Positions, questions and reviewers, newest first. Only the President and VPs see this.</p>
+          <p className={styles.sideBody}>Positions, questions and reviewers, newest first. Only the President and Vice Presidents see this.</p>
           {log.length === 0 ? (
             <p className={styles.writtenNone}>No changes yet.</p>
           ) : (

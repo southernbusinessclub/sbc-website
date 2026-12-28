@@ -77,15 +77,15 @@ const denied = (r) => Boolean(r.error) || (r.data ?? []).length === 0;
 // ---------------------------------------------------------------------------
 const run = Date.now().toString(36);
 const PEOPLE = {
-  brooke: { role: "social", label: "Social head" },
-  steve: { role: "legacy", label: "Legacy head" },
-  sarah: { role: "finance", label: "Finance head" },
-  nathan: { role: "marketing", label: "Marketing head" },
-  bella: { role: "secretary", label: "Secretary" },
-  cody: { role: "vp_internal", label: "VP of Internal Affairs" },
-  andrew: { role: "vp_external", label: "VP of External Affairs" },
-  jv: { role: "president", label: "President" },
-  member: { role: null, label: null }, // an ordinary club member
+  brooke: { role: "events" },
+  steve: { role: "development" },
+  sarah: { role: "treasurer" },
+  nathan: { role: "marketing" },
+  bella: { role: "secretary" },
+  cody: { role: "vp_events_development" },
+  andrew: { role: "vp_treasurer_marketing" },
+  jv: { role: "president" },
+  member: { role: null }, // an ordinary club member
 };
 const PASSWORD = `Pw-${randomUUID()}`;
 
@@ -93,8 +93,22 @@ section("Setup");
 // Close anything a crashed earlier run left open, so rounds don't overlap.
 sql("update public.feedback_rounds set closes_at = now() where opens_at <= now() and closes_at > now();");
 sql("delete from public.feedback_rounds where kind = 'extra' and opens_at > now();");
-// Positions come from members.officer_role: only this run's people hold one.
-sql("update public.members set officer_role = null where officer_role is not null;");
+// Roles come from members.position_key: only this run's people hold one, and
+// the roles themselves start as the migration seeds them.
+sql(`update public.members set position_key = null where position_key is not null;
+     insert into public.officer_positions (key, title, reports_to, leads, sort) values
+       ('president', 'President', null, true, 1),
+       ('vp_events_development', 'Vice President', null, true, 2),
+       ('vp_treasurer_marketing', 'Vice President', null, true, 3),
+       ('secretary', 'Secretary', null, false, 4),
+       ('events', 'Events Coordinator', 'vp_events_development', false, 5),
+       ('development', 'Development Coordinator', 'vp_events_development', false, 6),
+       ('treasurer', 'Treasurer', 'vp_treasurer_marketing', false, 7),
+       ('marketing', 'Marketing Director', 'vp_treasurer_marketing', false, 8)
+     on conflict (key) do update set title = excluded.title, reports_to = excluded.reports_to,
+       leads = excluded.leads, sort = excluded.sort;
+     delete from public.officer_positions where key not in ('president', 'vp_events_development',
+       'vp_treasurer_marketing', 'secretary', 'events', 'development', 'treasurer', 'marketing');`);
 
 for (const [key, p] of Object.entries(PEOPLE)) {
   p.email = `fbtest-${run}-${key}@southern.edu`;
@@ -109,7 +123,7 @@ for (const [key, p] of Object.entries(PEOPLE)) {
       last_name: `Test${run}`,
       email: p.email,
       member_since: "2026",
-      officer_role: p.label,
+      position_key: p.role,
     })
     .select("id")
     .single();
@@ -136,16 +150,18 @@ const DEFAULT_QUESTIONS = [
   ...SHARED.map((text) => ({ leader_position: null, text })),
   { leader_position: "president", text: "Sets a clear direction and priorities for the club" },
   { leader_position: "president", text: "Makes timely decisions and keeps both VP areas connected" },
-  { leader_position: "vp_internal", text: "Plans events and development trips with enough lead time" },
-  { leader_position: "vp_internal", text: "Keeps Internal Affairs roles and tasks clear" },
-  { leader_position: "vp_external", text: "Reviews work and gives useful feedback quickly" },
-  { leader_position: "vp_external", text: "Keeps fundraising and marketing goals clear" },
+  { leader_position: "vp_events_development", text: "Plans events and development trips with enough lead time" },
+  { leader_position: "vp_events_development", text: "Keeps Internal Affairs roles and tasks clear" },
+  { leader_position: "vp_treasurer_marketing", text: "Reviews work and gives useful feedback quickly" },
+  { leader_position: "vp_treasurer_marketing", text: "Keeps fundraising and marketing goals clear" },
 ];
 const DEFAULT_PAIRS = [
-  ["social", "vp_internal"], ["social", "president"], ["legacy", "vp_internal"], ["legacy", "president"],
-  ["finance", "vp_external"], ["finance", "president"], ["marketing", "vp_external"], ["marketing", "president"],
-  ["secretary", "vp_internal"], ["secretary", "vp_external"], ["secretary", "president"],
-  ["vp_internal", "president"], ["vp_external", "president"],
+  ["events", "vp_events_development"], ["events", "president"],
+  ["development", "vp_events_development"], ["development", "president"],
+  ["treasurer", "vp_treasurer_marketing"], ["treasurer", "president"],
+  ["marketing", "vp_treasurer_marketing"], ["marketing", "president"],
+  ["secretary", "vp_events_development"], ["secretary", "vp_treasurer_marketing"], ["secretary", "president"],
+  ["vp_events_development", "president"], ["vp_treasurer_marketing", "president"],
 ].map(([reviewer_position, leader_position]) => ({ reviewer_position, leader_position }));
 async function resetConfig() {
   const current = (await PEOPLE.jv.db.rpc("feedback_config")).data;
@@ -257,12 +273,13 @@ check(
 );
 check(
   "Officer can't write review pairs directly",
-  Boolean((await brooke.db.from("feedback_review_pairs").insert({ reviewer_position: "social", leader_position: "vp_external" })).error),
+  Boolean((await brooke.db.from("feedback_review_pairs").insert({ reviewer_position: "events", leader_position: "vp_treasurer_marketing" })).error),
 );
 check(
-  "Officer can't edit the positions list",
-  denied(await brooke.db.from("officer_positions").update({ leads: true }).eq("key", "social").select()) &&
-    sql("select leads from public.officer_positions where key = 'social';") === "f",
+  "Officer can't edit roles directly, even as a leader",
+  denied(await brooke.db.from("officer_positions").update({ leads: true }).eq("key", "events").select()) &&
+    denied(await jv.db.from("officer_positions").update({ title: "x" }).eq("key", "events").select()) &&
+    sql("select title || leads from public.officer_positions where key = 'events';") === "Events Coordinatorfalse",
 );
 check(
   "Officer can't read the change log",
@@ -336,20 +353,26 @@ const fieldEdit = await upd({ major: "Accounting" }, member.memberId);
 check("Officers can still edit other roster fields (/admin keeps working)", !fieldEdit.error && fieldEdit.data?.length === 1);
 
 // ---------------------------------------------------------------------------
-section("Positions: only the President and VPs change them");
-const setRole = (p, role, id) => p.db.from("members").update({ officer_role: role }).eq("id", id).select();
+section("Who holds a role: only the President and Vice Presidents change it");
+const setRole = (p, key, id) => p.db.from("members").update({ position_key: key }).eq("id", id).select();
 const roleOf = (id) => sql(`select coalesce(officer_role, '-') from public.members where id = '${id}';`);
 const cfg = async (p) => (await p.db.rpc("feedback_config")).data;
-check("Brooke (Social head) can't give someone a position", denied(await setRole(brooke, "Secretary", member.memberId)));
-check("Brooke can't make herself President", denied(await setRole(brooke, "President", brooke.memberId)));
-check("Brooke can't remove someone's position", denied(await setRole(brooke, null, steve.memberId)));
-check("A non-officer can't give themself a position", denied(await setRole(member, "President", member.memberId)));
+check("Brooke (Events Coordinator) can't give someone a role", denied(await setRole(brooke, "secretary", member.memberId)));
+check("Brooke can't make herself President", denied(await setRole(brooke, "president", brooke.memberId)));
+check("Brooke can't remove someone's role", denied(await setRole(brooke, null, steve.memberId)));
+check("A non-officer can't give themself a role", denied(await setRole(member, "president", member.memberId)));
 check(
-  "Those positions are unchanged",
-  roleOf(member.memberId) === "-" && roleOf(brooke.memberId) === "Social head" && roleOf(steve.memberId) === "Legacy head",
+  "Those roles are unchanged",
+  roleOf(member.memberId) === "-" && roleOf(brooke.memberId) === "Events Coordinator" &&
+    roleOf(steve.memberId) === "Development Coordinator",
 );
-check("A position has to be on the list", Boolean((await setRole(cody, "Supreme Leader", member.memberId)).error));
-check("Cody (VP) can give someone a position", !denied(await setRole(cody, "Secretary", member.memberId)));
+check("A role has to exist", Boolean((await setRole(cody, "supreme_leader", member.memberId)).error));
+check(
+  "Typing a title doesn't pick a role (two roles are both Vice President)",
+  Boolean((await cody.db.from("members").update({ officer_role: "Vice President" }).eq("id", member.memberId).select()).error),
+);
+check("Cody (Vice President) can give someone a role", !denied(await setRole(cody, "secretary", member.memberId)));
+check("Their title comes from the role", roleOf(member.memberId) === "Secretary");
 check("Cody can remove it again", !denied(await setRole(cody, null, member.memberId)));
 const positionLog = (await cfg(jv)).log;
 check(
@@ -391,7 +414,7 @@ check(
 );
 check(
   "Only the President and VPs can be reviewed",
-  Boolean((await saveAs(cody, await withIds(), [...DEFAULT_PAIRS, { reviewer_position: "president", leader_position: "social" }])).error),
+  Boolean((await saveAs(cody, await withIds(), [...DEFAULT_PAIRS, { reviewer_position: "president", leader_position: "events" }])).error),
 );
 check("Empty questions are refused", Boolean((await saveAs(cody, [...(await withIds()), { leader_position: null, text: "   " }])).error));
 check("A reviewed leader needs at least one question", Boolean((await saveAs(cody, [])).error));
@@ -409,6 +432,71 @@ check(
 check("JV sees the same log", JSON.stringify((await cfg(jv)).log[0]) === JSON.stringify(editLog[0]));
 const noop = await saveAs(cody, await withIds());
 check("Saving with no changes logs nothing", noop.data?.changed === false && JSON.stringify((await cfg(jv)).log[0]) === JSON.stringify(editLog[0]));
+
+// ---------------------------------------------------------------------------
+section("Roles: leaders rename, add and remove them; everything follows the role");
+const saveRole = (p, key, title, reportsTo = null, leads = false) =>
+  p.db.rpc("save_officer_role", { p_key: key, p_title: title, p_reports_to: reportsTo, p_leads: leads });
+const roleName = async (key) => (await cfg(jv)).positions.find((r) => r.key === key)?.name;
+check(
+  "The two Vice Presidents are told apart by who reports to them",
+  (await roleName("vp_events_development")) === "Vice President (oversees Events Coordinator and Development Coordinator)" &&
+    (await roleName("vp_treasurer_marketing")) === "Vice President (oversees Treasurer and Marketing Director)",
+);
+check("Brooke can't rename a role", Boolean((await saveRole(brooke, "events", "Events Lead", "vp_events_development")).error));
+check("Brooke can't add a role", Boolean((await saveRole(brooke, null, "Historian")).error));
+check("Brooke can't remove a role", Boolean((await brooke.db.rpc("delete_officer_role", { p_key: "marketing" })).error));
+const renamed = await saveRole(cody, "events", "Events Director", "vp_events_development");
+check("Cody renames Events Coordinator to Events Director", !renamed.error, renamed.error?.message);
+check("Brooke's title follows the role", roleOf(brooke.memberId) === "Events Director");
+check("…and she still reviews the same leaders", (await names(brooke)) === "Cody,Jv");
+check(
+  "Cody's full name follows the rename",
+  (await roleName("vp_events_development")) === "Vice President (oversees Events Director and Development Coordinator)",
+);
+check("Cody renames the President role", !(await saveRole(cody, "president", "Club President", null, true)).error);
+check(
+  "The open round's forms show the new title right away",
+  (await mine(steve)).find((a) => a.leader_name.startsWith("Jv"))?.leader_label === "Club President",
+);
+check("JV keeps leader access through the rename", (await cfg(jv)) !== null);
+check(
+  "The preview shows it too",
+  ((await jv.db.rpc("feedback_form_previews")).data ?? []).some((p) => p.leader_label === "Club President"),
+);
+const newRole = await saveRole(andrew, null, "Fundraising Chair", "vp_treasurer_marketing");
+check("Andrew adds a Fundraising Chair reporting to him", !newRole.error && Boolean(newRole.data), newRole.error?.message);
+check(
+  "His full name now includes it",
+  (await roleName("vp_treasurer_marketing")) === "Vice President (oversees Treasurer, Marketing Director and Fundraising Chair)",
+);
+check("Andrew gives the new role to someone", !denied(await setRole(andrew, newRole.data, member.memberId)));
+check("A role someone holds can't be removed", Boolean((await andrew.db.rpc("delete_officer_role", { p_key: newRole.data })).error));
+await setRole(andrew, null, member.memberId);
+check("Once nobody holds it, it can", !(await andrew.db.rpc("delete_officer_role", { p_key: newRole.data })).error);
+check(
+  "A role can't report to itself through another",
+  Boolean((await saveRole(cody, "vp_events_development", "Vice President", "events", true)).error),
+);
+sql(`update public.members set position_key = null where id in ('${jv.memberId}', '${andrew.memberId}');`);
+check("The last leader can't give up their leader role", denied(await setRole(cody, null, cody.memberId)) && roleOf(cody.memberId) === "Vice President");
+check(
+  "…or remove leader access from it",
+  Boolean((await saveRole(cody, "vp_events_development", "Vice President", null, false)).error),
+);
+sql(`update public.members set position_key = 'president' where id = '${jv.memberId}';
+     update public.members set position_key = 'vp_treasurer_marketing' where id = '${andrew.memberId}';`);
+const roleLog = (await cfg(andrew)).log.map((l) => `${l.by.split(" ")[0]}: ${l.what}`);
+check(
+  "The log shows who changed which role",
+  roleLog.includes("Cody: Renamed Events Coordinator to Events Director") &&
+    roleLog.includes("Andrew: Added the role Fundraising Chair") &&
+    roleLog.includes("Andrew: Removed the role Fundraising Chair"),
+  JSON.stringify(roleLog.slice(0, 10)),
+);
+await saveRole(cody, "events", "Events Coordinator", "vp_events_development");
+await saveRole(cody, "president", "President", null, true);
+check("Titles restored", roleOf(brooke.memberId) === "Events Coordinator" && roleOf(jv.memberId) === "President");
 
 // ---------------------------------------------------------------------------
 section("Cron route");
@@ -452,16 +540,22 @@ check("A closed round can't be renamed", Boolean(sqlFails(`update public.feedbac
 
 // ---------------------------------------------------------------------------
 section("Results stay with the person, not the position");
-check("Cody moves JV to Secretary", !denied(await setRole(cody, "Secretary", jv.memberId)));
-check("Cody makes Brooke President", !denied(await setRole(cody, "President", brooke.memberId)));
+check("Cody moves JV to Secretary", !denied(await setRole(cody, "secretary", jv.memberId)));
+check("Cody makes Brooke President", !denied(await setRole(cody, "president", brooke.memberId)));
 const jvMoved = (await jv.db.rpc("my_feedback_results")).data ?? [];
 check("JV still sees the results about him, labeled President", jvMoved.length === 1 && jvMoved[0].leader_label === "President");
 check("The new President sees none of them", ((await brooke.db.rpc("my_feedback_results")).data ?? []).length === 0);
 check("JV, no longer a leader, loses the editor", (await cfg(jv)) === null);
 check("Brooke, now President, gets it", (await cfg(brooke)) !== null);
-await setRole(cody, "President", jv.memberId);
-await setRole(cody, "Social head", brooke.memberId);
-check("Positions restored", roleOf(jv.memberId) === "President" && roleOf(brooke.memberId) === "Social head");
+await setRole(cody, "president", jv.memberId);
+await setRole(cody, "events", brooke.memberId);
+check("Roles restored", roleOf(jv.memberId) === "President" && roleOf(brooke.memberId) === "Events Coordinator");
+check("Cody renames the President role after the round closed", !(await saveRole(cody, "president", "Club President", null, true)).error);
+check(
+  "Closed results keep the title JV had then",
+  ((await jv.db.rpc("my_feedback_results")).data ?? [])[0]?.leader_label === "President",
+);
+await saveRole(cody, "president", "President", null, true);
 
 // ---------------------------------------------------------------------------
 section("Extra rounds and the schedule");
@@ -543,12 +637,12 @@ const appliedLog = (await cfg(jv)).log.slice(0, 6).map((l) => l.what);
 check(
   "The log lists each change",
   appliedLog.some((w) => w.startsWith("Reworded")) && appliedLog.some((w) => w.startsWith("Reordered")) &&
-    appliedLog.includes("Marketing head no longer reviews President") &&
+    appliedLog.includes("Marketing Director no longer reviews President") &&
     appliedLog.some((w) => w.startsWith("Applied to the open round")),
   JSON.stringify(appliedLog),
 );
 const ratingsFor = (a) => a.questions.map(() => 4);
-const brookeB = (await mine(brooke)).find((a) => a.leader_label === "VP of Internal Affairs");
+const brookeB = (await mine(brooke)).find((a) => a.leader_name.startsWith("Cody"));
 const first = await submit(brooke, brookeB.assignment_id, ratingsFor(brookeB));
 check("First response in round B", !first.error, first.error?.message);
 const late = await saveAs(andrew, await withIds(), DEFAULT_PAIRS);
@@ -571,16 +665,17 @@ await resetConfig();
 // ---------------------------------------------------------------------------
 section("Only the intended functions are callable from the API");
 const API = [
-  "confirm_feedback_schedule", "feedback_config", "feedback_current_round", "feedback_form_previews", "feedback_round_progress",
-  "feedback_schedule", "is_leader", "my_feedback_assignments", "my_feedback_results", "open_extra_feedback_round",
-  "save_feedback_config", "save_feedback_schedule", "submit_leader_feedback",
+  "confirm_feedback_schedule", "delete_officer_role", "feedback_config", "feedback_current_round", "feedback_form_previews",
+  "feedback_round_progress", "feedback_schedule", "is_leader", "my_feedback_assignments", "my_feedback_results",
+  "open_extra_feedback_round", "save_feedback_config", "save_feedback_schedule", "save_officer_role", "submit_leader_feedback",
 ];
 const privs = sql(
   `select string_agg(p.proname || ':' || has_function_privilege('anon', p.oid, 'execute') || ':' ||
      has_function_privilege('authenticated', p.oid, 'execute'), ',' order by p.proname)
    from pg_proc p
    where p.pronamespace = 'public'::regnamespace
-     and (p.proname like '%feedback%' or p.proname in ('is_leader', 'members_guard_position', 'members_guard_identity'));`,
+     and (p.proname like '%feedback%' or p.proname like '%officer_%' or p.proname in ('is_leader', 'members_guard_position',
+          'members_guard_identity', 'members_check_leader_remains'));`,
 ).split(",").map((x) => x.split(":"));
 check("Signed-out visitors can call none of them", privs.every(([, a]) => a === "false"), JSON.stringify(privs.filter(([, a]) => a !== "false")));
 const callable = privs.filter(([, , au]) => au === "true").map(([n]) => n).sort();

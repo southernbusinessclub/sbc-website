@@ -248,7 +248,7 @@ export default async function AccountPage() {
                 </Badge>
                 <h3 className={styles.sideCardTitle}>Leadership feedback</h3>
                 <p className={styles.sideCardBody}>
-                  Give feedback on the President and VPs when a round is open, and see your own results.
+                  Give feedback on the President and Vice Presidents when a round is open, and see your own results.
                 </p>
                 <Button
                   as="a"

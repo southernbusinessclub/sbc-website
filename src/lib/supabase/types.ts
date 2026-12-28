@@ -16,6 +16,7 @@ export interface Database {
           major: string | null;
           member_since: string;
           officer_role: string | null;
+          position_key: string | null;
           sms_opt_in: boolean;
           directory_opt_in: boolean;
           interests: string[];
@@ -125,7 +126,7 @@ export interface Database {
         Relationships: [];
       };
       officer_positions: {
-        Row: { key: string; label: string; leads: boolean; sort: number };
+        Row: { key: string; title: string; reports_to: string | null; leads: boolean; sort: number };
         Insert: Database["public"]["Tables"]["officer_positions"]["Row"];
         Update: Partial<Database["public"]["Tables"]["officer_positions"]["Row"]>;
         Relationships: [];
@@ -169,6 +170,11 @@ export interface Database {
         Returns: undefined;
       };
       is_leader: { Args: Record<string, never>; Returns: boolean };
+      save_officer_role: {
+        Args: { p_key: string | null; p_title: string; p_reports_to: string | null; p_leads: boolean };
+        Returns: string;
+      };
+      delete_officer_role: { Args: { p_key: string }; Returns: undefined };
       feedback_current_round: {
         Args: Record<string, never>;
         Returns: Array<{ round_name: string; closes_at: string }>;
@@ -216,7 +222,13 @@ export interface Database {
       open_extra_feedback_round: { Args: Record<string, never>; Returns: string };
       feedback_form_previews: {
         Args: Record<string, never>;
-        Returns: Array<{ leader_name: string; leader_label: string; questions: string[]; source: "open" | "next" }>;
+        Returns: Array<{
+          leader_name: string;
+          leader_label: string;
+          position_name: string;
+          questions: string[];
+          source: "open" | "next";
+        }>;
       };
       feedback_config: { Args: Record<string, never>; Returns: FeedbackConfig | null };
       save_feedback_config: {
@@ -264,7 +276,7 @@ export interface Database {
 }
 
 export interface FeedbackConfig {
-  positions: Array<{ key: string; label: string; leads: boolean; holders: Array<{ id: string; name: string }> }>;
+  positions: Array<{ key: string; title: string; name: string; leads: boolean; holders: Array<{ id: string; name: string }> }>;
   questions: Array<{ id: string; leader_position: string | null; text: string }>;
   pairs: Array<{ reviewer_position: string; leader_position: string }>;
   open_round: { name: string; has_responses: boolean } | null;

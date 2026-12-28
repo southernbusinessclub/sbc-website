@@ -8,6 +8,7 @@ import styles from "./feedback.module.css";
 export interface FormPreview {
   leader_name: string;
   leader_label: string;
+  position_name: string;
   questions: string[];
   source: "open" | "next";
 }
@@ -19,7 +20,7 @@ export function FormPreviews({ previews }: { previews: FormPreview[] }) {
   return (
     <div>
       <div className="sbc-eyebrow" style={{ marginBottom: 10 }}>
-        President &amp; VPs
+        President &amp; Vice Presidents
       </div>
       <h2 className={styles.blockTitle}>The forms</h2>
       <p className={styles.blockBody}>
@@ -29,7 +30,7 @@ export function FormPreviews({ previews }: { previews: FormPreview[] }) {
       <div className={styles.stack}>
         {previews.length === 0 ? (
           <Card variant="sunken">
-            <p className={styles.empty}>No one holds a President or VP position yet.</p>
+            <p className={styles.empty}>No one holds a leader role yet.</p>
           </Card>
         ) : null}
         {previews.map((p) => {
@@ -40,7 +41,7 @@ export function FormPreviews({ previews }: { previews: FormPreview[] }) {
                 <div>
                   <div className={styles.leaderName}>{p.leader_name}</div>
                   <div className={styles.leaderRole}>
-                    {p.leader_label} · {p.questions.length} ratings
+                    {p.position_name} · {p.questions.length} ratings
                   </div>
                 </div>
                 {open === key ? (

@@ -20,18 +20,18 @@ const svc = createClient(URL_, process.env.TEST_SUPABASE_SERVICE_ROLE_KEY, { aut
 
 const PEOPLE = [
   ["president", "JV", "President"],
-  ["vp_internal", "Cody", "VP of Internal Affairs"],
-  ["vp_external", "Andrew", "VP of External Affairs"],
+  ["vp_events_development", "Cody", "Vice President"],
+  ["vp_treasurer_marketing", "Andrew", "Vice President"],
   ["secretary", "Bella", "Secretary"],
-  ["social", "Brooke", "Social head"],
-  ["legacy", "Steve", "Legacy head"],
-  ["finance", "Sarah", "Finance head"],
-  ["marketing", "Nathan", "Marketing head"],
+  ["events", "Brooke", "Events Coordinator"],
+  ["development", "Steve", "Development Coordinator"],
+  ["treasurer", "Sarah", "Treasurer"],
+  ["marketing", "Nathan", "Marketing Director"],
 ];
 
-// Positions come from members.officer_role: only the preview accounts hold one.
+// Roles come from members.position_key: only the preview accounts hold one.
 {
-  const { error } = await svc.from("members").update({ officer_role: null }).not("officer_role", "is", null);
+  const { error } = await svc.from("members").update({ position_key: null }).not("position_key", "is", null);
   if (error) throw error;
 }
 const password = () => randomBytes(9).toString("base64url");
@@ -39,7 +39,7 @@ const password = () => randomBytes(9).toString("base64url");
 const { data: list } = await svc.auth.admin.listUsers({ perPage: 1000 });
 const people = {};
 for (const [role, first, label] of PEOPLE) {
-  const email = `sbc-preview-${role.replace("_", "-")}@southern.edu`;
+  const email = `sbc-preview-${role.replaceAll("_", "-")}@southern.edu`;
   const pw = password();
   let user = list.users.find((u) => u.email === email);
   if (user) {
@@ -52,12 +52,12 @@ for (const [role, first, label] of PEOPLE) {
   }
   let { data: member } = await svc.from("members").select("id").eq("email", email).maybeSingle();
   if (member) {
-    const { error } = await svc.from("members").update({ officer_role: label }).eq("id", member.id);
+    const { error } = await svc.from("members").update({ position_key: role }).eq("id", member.id);
     if (error) throw error;
   } else {
     const { data, error } = await svc
       .from("members")
-      .insert({ user_id: user.id, first_name: first, last_name: "(Preview)", email, member_since: "2025", officer_role: label, major: "Business", standing: "Senior" })
+      .insert({ user_id: user.id, first_name: first, last_name: "(Preview)", email, member_since: "2025", position_key: role, major: "Business", standing: "Senior" })
       .select("id")
       .single();
     if (error) throw error;
@@ -78,7 +78,7 @@ const { error: closeErr } = await svc
 if (closeErr) throw closeErr;
 
 async function openRound() {
-  const { error } = await people.vp_internal.db.rpc("open_extra_feedback_round");
+  const { error } = await people.vp_events_development.db.rpc("open_extra_feedback_round");
   if (error) throw error;
 }
 
@@ -100,7 +100,7 @@ const SAMPLE = {
 };
 await openRound();
 let n = 0;
-for (const role of ["social", "legacy", "finance", "marketing", "secretary", "vp_internal", "vp_external"]) {
+for (const role of ["events", "development", "treasurer", "marketing", "secretary", "vp_events_development", "vp_treasurer_marketing"]) {
   for (const a of (await people[role].db.rpc("my_feedback_assignments")).data ?? []) {
     const i = n++ % 4;
     const { error } = await people[role].db.rpc("submit_leader_feedback", {
@@ -120,7 +120,7 @@ const lines = [
   "# Leadership feedback preview — TEST database only. Sample accounts, not real people.",
   `# Created ${new Date().toISOString()}. Re-run supabase/tests/preview-seed.mjs to reset.`,
   "",
-  ...Object.values(people).map((p) => `${p.first.padEnd(7)} ${p.label.padEnd(23)} ${p.email.padEnd(40)} ${p.pw}`),
+  ...Object.values(people).map((p) => `${p.first.padEnd(7)} ${p.label.padEnd(24)} ${p.email.padEnd(48)} ${p.pw}`),
   "",
 ];
 writeFileSync(".env.preview-logins.local", lines.join("\n"));

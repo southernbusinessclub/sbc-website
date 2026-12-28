@@ -68,14 +68,15 @@ security boundary, not an oversight). To promote the very first one:
    "Auto Confirm" checked instead).
 3. In the SQL Editor:
    ```sql
-   insert into public.members (user_id, first_name, last_name, email, member_since, officer_role)
-   select id, 'First', 'Last', email, '2026', 'Officer Title'
+   insert into public.members (user_id, first_name, last_name, email, member_since, position_key)
+   select id, 'First', 'Last', email, '2026', 'president'
    from auth.users
    where email = 'their-email@southern.edu';
    ```
 
-Every officer after that can be promoted from `/admin` → Roster → the
-"Officer role" field directly — no database access needed.
+(`position_key` is a role from `officer_positions`; the officer's title is
+filled in from it.) Every officer after that is given a role by the President
+or a Vice President in `/admin` → Roster — no database access needed.
 
 ## Leadership feedback
 
@@ -84,10 +85,20 @@ Officers review the President and VPs at `/account/leadership-feedback`
 submission each, results only after a round closes with 3+ responses — are
 enforced in the database (`supabase/migrations/20261228*`).
 
-**Positions** are the "Officer role" column in `/admin` → Roster, chosen
-from a fixed list (`officer_positions`). Only the President and VPs can
-change who holds a position; the database enforces it and logs every change.
-The list itself is edited by the site admin in the Supabase Table Editor.
+**Roles** live in `/admin`. The President and Vice Presidents add, rename
+and remove roles in the Roles tab (including which roles report to which —
+that's how the two Vice Presidents are told apart) and choose who holds each
+one in the Roster tab. Every role has a stable key, and leadership feedback,
+leader access and who reviews whom all follow the key, never the title, so
+a rename changes nothing else. A new title shows on an open round's forms at
+once; closed rounds keep the title the person had. Every change is logged.
+
+**When officers change** (e.g. each new school year): in Roster, give each
+new officer their role and set the outgoing ones to "Not an officer". If the
+structure changes — a new title, a different role reporting to each Vice
+President — change it in Roles first. Then check the review pairs on the
+Leadership feedback page. Someone must always hold a leader role; the
+database refuses a change through the site that would leave nobody.
 
 **Questions and reviewers** are edited by the President and VPs on the
 Leadership feedback page, which also shows them every leader's form exactly

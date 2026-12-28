@@ -85,12 +85,15 @@ create table public.feedback_rounds (
   exclude using gist (tstzrange(opens_at, closes_at) with &&)
 );
 
--- Who was reviewed in a round, as what, and the exact questions asked — a
--- snapshot, so later position or question edits never rewrite a past round.
--- Results follow leader_member_id: the person, not the position.
+-- Who was reviewed in a round, in which role, and the exact questions asked
+-- — a snapshot, so later role or question edits never rewrite a past round.
+-- leader_label follows renames of the role while the round is open
+-- (feedback_sync_open_round_titles) and then keeps the title the person had.
+-- Results follow leader_member_id: the person, not the role.
 create table public.feedback_round_leaders (
   round_id uuid not null references public.feedback_rounds (id) on delete restrict,
   leader_member_id uuid not null references public.members (id) on delete restrict,
+  leader_position text references public.officer_positions (key) on update cascade on delete set null,
   leader_label text not null,
   questions text[] not null check (array_length(questions, 1) between 1 and 40),
   primary key (round_id, leader_member_id)
@@ -236,6 +239,28 @@ create trigger feedback_assignments_guard
 before update or delete on public.feedback_assignments
 for each row execute function public.feedback_assignments_guard();
 
+-- A renamed role shows its new title on the open round's forms right away.
+-- Closed rounds keep the title the person had then.
+create or replace function public.feedback_sync_open_round_titles()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.feedback_round_leaders rl
+  set leader_label = new.title
+  from public.feedback_rounds fr
+  where rl.round_id = fr.id and rl.leader_position = new.key
+    and fr.opens_at <= now() and fr.closes_at > now();
+  return new;
+end;
+$$;
+
+create trigger feedback_sync_open_round_titles
+after update of title on public.officer_positions
+for each row execute function public.feedback_sync_open_round_titles();
+
 -- ---------------------------------------------------------------------------
 -- Internal helpers (not callable from the API)
 -- ---------------------------------------------------------------------------
@@ -282,10 +307,10 @@ begin
     where materialized_at is null and opens_at <= now() and closes_at > now()
     for update skip locked
   loop
-    insert into public.feedback_round_leaders (round_id, leader_member_id, leader_label, questions)
-    select distinct on (lm.id) r.id, lm.id, lp.label, public.feedback_questions_for(lp.key)
+    insert into public.feedback_round_leaders (round_id, leader_member_id, leader_position, leader_label, questions)
+    select distinct on (lm.id) r.id, lm.id, lp.key, lp.title, public.feedback_questions_for(lp.key)
     from public.officer_positions lp
-    join public.members lm on lm.officer_role = lp.label
+    join public.members lm on lm.position_key = lp.key
     where lp.leads
       and exists (select 1 from public.feedback_review_pairs p where p.leader_position = lp.key)
       and coalesce(array_length(public.feedback_questions_for(lp.key), 1), 0) > 0
@@ -296,8 +321,8 @@ begin
     from public.feedback_review_pairs p
     join public.officer_positions rp on rp.key = p.reviewer_position
     join public.officer_positions lp on lp.key = p.leader_position
-    join public.members rm on rm.officer_role = rp.label
-    join public.members lm on lm.officer_role = lp.label
+    join public.members rm on rm.position_key = rp.key
+    join public.members lm on lm.position_key = lp.key
     join public.feedback_round_leaders rl on rl.round_id = r.id and rl.leader_member_id = lm.id
     where rm.id <> lm.id;
 
@@ -610,7 +635,7 @@ $$;
 -- round's snapshot when that leader is in it, otherwise what the next round
 -- would ask. Read-only; nothing here can save a response.
 create or replace function public.feedback_form_previews()
-returns table (leader_name text, leader_label text, questions text[], source text)
+returns table (leader_name text, leader_label text, position_name text, questions text[], source text)
 language plpgsql
 security definer
 set search_path = public
@@ -622,11 +647,11 @@ begin
   perform public.feedback_open_due_rounds();
 
   return query
-  select m.first_name || ' ' || m.last_name, coalesce(rl.leader_label, p.label),
+  select m.first_name || ' ' || m.last_name, coalesce(rl.leader_label, p.title), public.officer_position_name(p.key),
          coalesce(rl.questions, public.feedback_questions_for(p.key)),
          case when rl.round_id is not null then 'open' else 'next' end
   from public.officer_positions p
-  join public.members m on m.officer_role = p.label
+  join public.members m on m.position_key = p.key
   left join public.feedback_round_leaders rl
     on rl.leader_member_id = m.id
    and rl.round_id = (select fr.id from public.feedback_rounds fr where fr.opens_at <= now() and fr.closes_at > now())
@@ -655,10 +680,10 @@ begin
   return jsonb_build_object(
     'positions', (
       select coalesce(jsonb_agg(jsonb_build_object(
-        'key', p.key, 'label', p.label, 'leads', p.leads,
+        'key', p.key, 'title', p.title, 'name', public.officer_position_name(p.key), 'leads', p.leads,
         'holders', (select coalesce(jsonb_agg(jsonb_build_object('id', m.id, 'name', m.first_name || ' ' || m.last_name)
                                               order by m.first_name), '[]'::jsonb)
-                    from public.members m where m.officer_role = p.label)
+                    from public.members m where m.position_key = p.key)
       ) order by p.sort), '[]'::jsonb)
       from public.officer_positions p
     ),
@@ -707,7 +732,7 @@ declare
   applied boolean;
 begin
   if not public.is_leader() then
-    raise exception 'Only the President and VPs can edit feedback questions.';
+    raise exception 'Only the President and Vice Presidents can edit feedback questions.';
   end if;
   if jsonb_typeof(p_questions) is distinct from 'array' or jsonb_typeof(p_pairs) is distinct from 'array' then
     raise exception 'Questions and pairs must be lists.';
@@ -739,7 +764,7 @@ begin
   if exists (select 1 from jsonb_to_recordset(q) x (leader_position text)
              where x.leader_position is not null
                and not exists (select 1 from public.officer_positions p where p.key = x.leader_position and p.leads)) then
-    raise exception 'Questions can only be about the President or a VP.';
+    raise exception 'Questions can only be about the President or a Vice President.';
   end if;
   if exists (select 1 from jsonb_to_recordset(pairs) x (reviewer_position text, leader_position text)
              where x.reviewer_position = x.leader_position) then
@@ -748,9 +773,9 @@ begin
   if exists (select 1 from jsonb_to_recordset(pairs) x (reviewer_position text, leader_position text)
              where not exists (select 1 from public.officer_positions p where p.key = x.reviewer_position)
                 or not exists (select 1 from public.officer_positions p where p.key = x.leader_position and p.leads)) then
-    raise exception 'Only the President and VPs can be reviewed, and only by an officer position.';
+    raise exception 'Only the President and Vice Presidents can be reviewed, and only by an officer position.';
   end if;
-  select string_agg(p.label, ', ') into bad
+  select string_agg(public.officer_position_name(p.key), ', ') into bad
   from public.officer_positions p
   where p.leads
     and exists (select 1 from jsonb_to_recordset(pairs) x (leader_position text) where x.leader_position = p.key)
@@ -764,7 +789,7 @@ begin
   with
     scope_label as (
       select null::text as key, 'every leader' as label
-      union all select p.key, p.label || ' only' from public.officer_positions p where p.leads
+      union all select p.key, 'only the ' || public.officer_position_name(p.key) from public.officer_positions p where p.leads
     ),
     old_q as (select id, leader_position, text, sort from public.feedback_questions),
     new_q as (select * from jsonb_to_recordset(q) x (id uuid, leader_position text, text text, ord int)),
@@ -775,11 +800,11 @@ begin
       from old_q o join new_q n on n.id = o.id and n.leader_position is not distinct from o.leader_position
     ),
     lines as (
-      select 1 as k, format('Added question "%s" (%s)', n.text, s.label) as line
+      select 1 as k, format('Added question "%s" — %s', n.text, s.label) as line
       from new_q n join scope_label s on s.key is not distinct from n.leader_position
       where not exists (select 1 from old_q o where o.id = n.id)
       union all
-      select 2, format('Removed question "%s" (%s)', o.text, s.label)
+      select 2, format('Removed question "%s" — %s', o.text, s.label)
       from old_q o join scope_label s on s.key is not distinct from o.leader_position
       where not exists (select 1 from new_q n where n.id = o.id)
       union all
@@ -793,18 +818,18 @@ begin
       join scope_label sn on sn.key is not distinct from n.leader_position
       where n.leader_position is distinct from o.leader_position
       union all
-      select 5, format('Reordered questions (%s)', s.label)
+      select 5, format('Reordered questions — %s', s.label)
       from (select distinct scope from kept where old_pos <> new_pos) r
       join scope_label s on s.key is not distinct from r.scope
       union all
-      select 6, format('%s now reviews %s', rp.label, lp.label)
+      select 6, format('%s now reviews %s', public.officer_position_name(rp.key), public.officer_position_name(lp.key))
       from jsonb_to_recordset(pairs) x (reviewer_position text, leader_position text)
       join public.officer_positions rp on rp.key = x.reviewer_position
       join public.officer_positions lp on lp.key = x.leader_position
       where not exists (select 1 from public.feedback_review_pairs o
                         where o.reviewer_position = x.reviewer_position and o.leader_position = x.leader_position)
       union all
-      select 7, format('%s no longer reviews %s', rp.label, lp.label)
+      select 7, format('%s no longer reviews %s', public.officer_position_name(rp.key), public.officer_position_name(lp.key))
       from public.feedback_review_pairs o
       join public.officer_positions rp on rp.key = o.reviewer_position
       join public.officer_positions lp on lp.key = o.leader_position
@@ -861,7 +886,7 @@ declare
   closes timestamptz := public.feedback_et_midnight((now() at time zone 'America/New_York')::date + 14);
 begin
   if not public.is_leader() then
-    raise exception 'Only the President and VPs can open a feedback round.';
+    raise exception 'Only the President and Vice Presidents can open a feedback round.';
   end if;
 
   select min(opens_at) into next_scheduled
@@ -925,7 +950,7 @@ declare
   w jsonb;
 begin
   if not public.is_leader() then
-    raise exception 'Only the President and VPs can edit the feedback schedule.';
+    raise exception 'Only the President and Vice Presidents can edit the feedback schedule.';
   end if;
 
   for w in select * from jsonb_array_elements(p_windows) loop
@@ -974,7 +999,7 @@ set search_path = public
 as $$
 begin
   if not public.is_leader() then
-    raise exception 'Only the President and VPs can confirm the feedback schedule.';
+    raise exception 'Only the President and Vice Presidents can confirm the feedback schedule.';
   end if;
   if (select count(*) from public.feedback_windows where school_year_start = p_school_year_start) <> 3 then
     raise exception 'Enter all three windows before confirming.';
@@ -1055,7 +1080,7 @@ begin
   select 'schedule:' || next_year || ':' || today, 'schedule', m.email, m.first_name, null::text,
          null::timestamptz, next_year
   from public.members m
-  join public.officer_positions p on p.label = m.officer_role and p.leads
+  join public.officer_positions p on p.key = m.position_key and p.leads
   where today >= make_date(next_year, 8, 1)
     and not exists (select 1 from public.feedback_year_confirmations c where c.school_year_start = next_year)
     and not exists (select 1 from public.feedback_email_log l
@@ -1076,6 +1101,7 @@ $$;
 -- Grants. Supabase grants EXECUTE to public by default, so revoke first.
 -- ---------------------------------------------------------------------------
 revoke execute on function
+  public.feedback_sync_open_round_titles(),
   public.feedback_rounds_guard(), public.feedback_responses_guard(), public.feedback_assignments_guard(),
   public.feedback_et_midnight(date), public.feedback_questions_for(text), public.feedback_open_due_rounds(),
   public.feedback_rebuild_open_round(), public.feedback_scramble_round(uuid), public.feedback_scramble_closed_rounds(),
@@ -1112,19 +1138,19 @@ insert into public.feedback_questions (leader_position, text, sort) values
   (null, 'Gives officers real ownership without leaving them on their own', 6),
   ('president', 'Sets a clear direction and priorities for the club', 1),
   ('president', 'Makes timely decisions and keeps both VP areas connected', 2),
-  ('vp_internal', 'Plans events and development trips with enough lead time', 1),
-  ('vp_internal', 'Keeps Internal Affairs roles and tasks clear', 2),
-  ('vp_external', 'Reviews work and gives useful feedback quickly', 1),
-  ('vp_external', 'Keeps fundraising and marketing goals clear', 2);
+  ('vp_events_development', 'Plans events and development trips with enough lead time', 1),
+  ('vp_events_development', 'Keeps Internal Affairs roles and tasks clear', 2),
+  ('vp_treasurer_marketing', 'Reviews work and gives useful feedback quickly', 1),
+  ('vp_treasurer_marketing', 'Keeps fundraising and marketing goals clear', 2);
 
 insert into public.feedback_review_pairs (reviewer_position, leader_position) values
-  ('social', 'vp_internal'), ('social', 'president'),
-  ('legacy', 'vp_internal'), ('legacy', 'president'),
-  ('finance', 'vp_external'), ('finance', 'president'),
-  ('marketing', 'vp_external'), ('marketing', 'president'),
-  ('secretary', 'vp_internal'), ('secretary', 'vp_external'), ('secretary', 'president'),
-  ('vp_internal', 'president'),
-  ('vp_external', 'president');
+  ('events', 'vp_events_development'), ('events', 'president'),
+  ('development', 'vp_events_development'), ('development', 'president'),
+  ('treasurer', 'vp_treasurer_marketing'), ('treasurer', 'president'),
+  ('marketing', 'vp_treasurer_marketing'), ('marketing', 'president'),
+  ('secretary', 'vp_events_development'), ('secretary', 'vp_treasurer_marketing'), ('secretary', 'president'),
+  ('vp_events_development', 'president'),
+  ('vp_treasurer_marketing', 'president');
 
 -- Spring 2027 is the one remaining window this school year; later years are
 -- entered by the President/VPs on the Leadership feedback page.
