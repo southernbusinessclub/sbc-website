@@ -29,7 +29,7 @@ export function SiteFooter() {
           <div className={styles.social}>
             <a
               className={styles.socialLink}
-              href="https://www.instagram.com/businessclubsau"
+              href="https://www.instagram.com/saubusinessclub"
               aria-label="Instagram"
               target="_blank"
               rel="noopener noreferrer"
